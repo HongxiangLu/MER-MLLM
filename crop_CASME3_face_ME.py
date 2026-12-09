@@ -11,10 +11,10 @@ def crop_safe(im, box):
     # 将检测框限制在图像边界内。
     w, h = im.size
     x1, y1, x2, y2 = map(int, box)
-    x1 = max(0, x1); y1 = max(0, y1)
-    x2 = min(w, x2); y2 = min(h, y2)
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
     if x2 <= x1 or y2 <= y1:
-        return None
+        raise ValueError(f'无效的人脸裁剪框 {box}')
     return im.crop((x1, y1, x2, y2))
 
 
@@ -34,57 +34,32 @@ def main():
 
     workbook = xlrd.open_workbook(args.label_file)
     sheet = workbook.sheet_by_index(0)
-    num_rows = sheet.nrows
-    for row_idx in range(1, num_rows):
+    for row_idx in range(1, sheet.nrows):
         row = sheet.row_values(row_idx)
-
         subject_id = str(row[0])
         session_id = str(row[1])
         image_dir = os.path.join(args.data_root, subject_id, session_id.lower(), 'color')
-
-        onset = int(row[2])
-        apex = int(row[3])
-        offset = int(row[4])
+        onset, offset = int(row[2]), int(row[4])
         if onset == 0:
             continue
-        if onset == apex:
-            apex = (onset + offset) // 2
-
-        img_path = []
-        for i in range(onset, offset+1):
-            img_num = str(i) + '.jpg'
-            img_path.append(os.path.join(image_dir, img_num))
 
         # 整段复用起始帧的人脸框，保持裁剪区域一致。
-        img = Image.open(img_path[0])
-
-        img_format = img.format
-        img_mode = img.mode
-        face1, _ = mtcnn.detect(img)
-        next_imgs = []
-        if face1 is not None:
-            box = face1[0]
-            cropped_img1 = crop_safe(img, box)
-            cropped_img1 = cropped_img1.convert(img_mode)
-            cropped_img1.format = img_format
-
-            for next_img_path in img_path:
-                if not os.path.exists(next_img_path):
-                    continue
-                next_img = Image.open(next_img_path)
-                cropped_img2 = crop_safe(next_img, box)
-                cropped_img2 = cropped_img2.convert(img_mode)
-                cropped_img2.format = img_format
-                next_imgs.append((os.path.basename(next_img_path), cropped_img2))
-        else:
+        with Image.open(os.path.join(image_dir, f'{onset}.jpg')) as reference:
+            image_mode = reference.mode
+            faces, _ = mtcnn.detect(reference)
+        if faces is None:
             continue
 
-        if not os.path.exists(os.path.join(args.output_dir, subject_id, session_id)):
-            os.makedirs(os.path.join(args.output_dir, subject_id, session_id))
-
-        for frame_name, cropped_next_img in next_imgs:
-            save_path2 = os.path.join(args.output_dir, subject_id, session_id, frame_name)
-            cropped_next_img.save(save_path2)
+        output_dir = os.path.join(args.output_dir, subject_id, session_id)
+        os.makedirs(output_dir, exist_ok=True)
+        for frame_id in range(onset, offset + 1):
+            frame_name = f'{frame_id}.jpg'
+            frame_path = os.path.join(image_dir, frame_name)
+            if not os.path.exists(frame_path):
+                continue
+            with Image.open(frame_path) as image, crop_safe(image, faces[0]) as cropped:
+                with cropped.convert(image_mode) as converted:
+                    converted.save(os.path.join(output_dir, frame_name))
 
 
 if __name__ == '__main__':
