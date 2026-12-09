@@ -75,19 +75,16 @@ def main():
                 cropped_img2 = crop_safe(next_img, box)
                 cropped_img2 = cropped_img2.convert(img_mode)
                 cropped_img2.format = img_format
-                next_imgs.append(cropped_img2)
+                next_imgs.append((os.path.basename(next_img_path), cropped_img2))
         else:
             continue
 
         if not os.path.exists(os.path.join(args.output_dir, subject_id, session_id)):
             os.makedirs(os.path.join(args.output_dir, subject_id, session_id))
 
-        num = onset
-
-        for cropped_next_img in (next_imgs):
-            save_path2 = os.path.join(args.output_dir, subject_id, session_id, str(num)+'.jpg')
+        for frame_name, cropped_next_img in next_imgs:
+            save_path2 = os.path.join(args.output_dir, subject_id, session_id, frame_name)
             cropped_next_img.save(save_path2)
-            num += 1
 
 
 if __name__ == '__main__':
