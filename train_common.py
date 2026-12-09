@@ -12,6 +12,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.utils.data as data
+from PIL import Image
 from peft import LoraConfig, PeftModel, TaskType, get_peft_model, prepare_model_for_kbit_training
 from sklearn.metrics import accuracy_score, confusion_matrix
 from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
@@ -346,6 +347,15 @@ def cleanup_cuda():
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def read_clip_frames(paths, image_size):
+    frames = []
+    for path in paths:
+        with Image.open(path) as image:
+            image = image.convert("RGB").resize((image_size, image_size), Image.Resampling.BILINEAR)
+            frames.append(np.array(image, dtype=np.uint8))
+    return np.stack(frames)
 
 
 def collate_fn(batch):

@@ -15,12 +15,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch.utils.data as data
-from PIL import Image
 
 from train_common import (
     action_units_nouns, add_training_arguments, au_to_description, build_answer_from_template,
     build_instruction, class_names_by_id, compute_metrics_from_confusion, parse_training_args, prepare_training,
-    run_split, set_seed,
+    read_clip_frames, run_split, set_seed,
 )
 
 
@@ -293,12 +292,7 @@ class CASME3Dataset(data.Dataset):
 
     def __getitem__(self, idx):
         sample = self.samples[idx]
-        frames = []
-        for path in sample["paths"]:
-            with Image.open(path) as image:
-                image = image.convert("RGB").resize((self.image_size, self.image_size), Image.Resampling.BILINEAR)
-                frames.append(np.array(image, dtype=np.uint8))
-        return dict(video=np.stack(frames), label=sample["label"], emotion=sample["emotion"],
+        return dict(video=read_clip_frames(sample["paths"], self.image_size), label=sample["label"], emotion=sample["emotion"],
                     sample_id=sample["sample_id"], answer=build_answer_from_template(
                         sample["au_text"], sample["emotion"], randomize=self.phase == "train"))
 
