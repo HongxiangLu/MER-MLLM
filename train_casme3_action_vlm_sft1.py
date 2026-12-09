@@ -1003,6 +1003,9 @@ def main():
     if args.loso_shard_world_size < 1 or not 0 <= args.loso_shard_rank < args.loso_shard_world_size:
         raise ValueError("Invalid LOSO shard configuration.")
     loso_list = loso_list[args.loso_shard_rank::args.loso_shard_world_size]
+    config = dict(arguments=vars(args), loso_subjects=loso_list,
+                  instruction=build_instruction(), au_descriptions=action_units_nouns)
+    print("本次训练或评估配置\n" + json.dumps(config, ensure_ascii=False, indent=2), flush=True)
     all_results = [run_one_loso(args, name) for name in loso_list]
     if not args.worker:
         aggregate_saved_results(args.output_dir)
