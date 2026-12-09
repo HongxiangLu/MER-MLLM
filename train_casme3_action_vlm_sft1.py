@@ -1,9 +1,7 @@
-"""CASME3: full-clip native Qwen2.5-VL, AU-description -> emotion SFT.
+"""用 Qwen2.5-VL 对 CAS(ME)³ 微表情片段进行监督微调。
 
-Standalone replacement for the uploaded two-frame LAQ/action-token script.
-Python >= 3.10; tested APIs: transformers 4.51.3, peft 0.15.2.
-Targets are natural-language action descriptions followed by the emotion.
-AU annotations are NEVER included in the inference prompt.
+训练答案由面部动作描述和情绪类别组成。推理提示仅包含视频与任务指令。
+适用环境为 Python 3.10 及以上，原脚本使用 transformers 4.51.3 和 peft 0.15.2。
 """
 import argparse
 import contextlib
@@ -29,21 +27,7 @@ from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditi
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-# The original external models.Text dictionary was not attached.
-# Built-in wording; --au-description-json can supply the original dictionary.
-# action_units_nouns = {
-#     1: "inner brow raising", 2: "outer brow raising", 4: "brow lowering",
-#     5: "upper lid raising", 6: "cheek raising", 7: "lid tightening",
-#     9: "nose wrinkling", 10: "upper lip raising", 11: "nasolabial furrow deepening",
-#     12: "lip corner pulling", 13: "sharp lip pulling", 14: "dimpling",
-#     15: "lip corner depressing", 16: "lower lip depressing", 17: "chin raising",
-#     18: "lip puckering", 20: "lip stretching", 22: "lip funneling",
-#     23: "lip tightening", 24: "lip pressing", 25: "lips parting",
-#     26: "jaw dropping", 27: "mouth stretching", 28: "lip sucking",
-#     41: "lid drooping", 42: "eye slit narrowing", 43: "eye closure",
-#     44: "squinting", 45: "blinking", 46: "winking",
-# }
-
+# 可通过 --au-description-json 替换内置的动作单元描述。
 action_units_nouns = {
     1: "raised inner eyebrows",
     2: "raised outer eyebrows",
@@ -53,10 +37,10 @@ action_units_nouns = {
     7: "tightened eyelids",
     9: "wrinkled nose",
     10: "raised upper lip",
-    12: "a smile",  # pulled lip corners
+    12: "a smile",
     14: "tightened lip corners",
-    15: "lowered lip corners",  # 有15不看12
-    16: "lowered lower lip",  # opening the mouth
+    15: "lowered lip corners",
+    16: "lowered lower lip",
     17: "raised chin",
     18: "contracted lips",
     20: "stretched lips",
@@ -245,9 +229,6 @@ def build_answer_from_template(au_text, emotion, randomize=True):
         f"The facial actions include {au_text}. Therefore, the micro-expression category is {emotion}.",
         f"Observed facial actions include {au_text}. This pattern corresponds to a {emotion} micro-expression.",
         f"The face shows {au_text}. These facial movements indicate a {emotion} micro-expression.",
-        # f"The visible facial action is {au_text}. The most likely micro-expression category is {emotion}.",
-        # f"There is evidence of {au_text}. Based on these actions, the micro-expression is {emotion}.",
-        # f"Facial muscle activity includes {au_text}. This expression should be classified as {emotion}.",
     ]
     if randomize:
         return random.choice(templates)
@@ -613,7 +594,7 @@ def build_sft_batch(batch, processor, model, args, include_answers=True):
     prompts = [prompt] * len(batch["videos"])
     common = dict(videos=batch["videos"], fps=args.sampled_fps, padding=True,
                   return_tensors="pt", do_resize=False, input_data_format="channels_last")
-    # Native processor expands video placeholders BEFORE prompt lengths are measured.
+    # 先展开视频占位符，再计算提示词长度。
     prompt_inputs = processor(text=prompts, **common)
     device = get_embedding_device(model)
     if not include_answers:
@@ -635,7 +616,7 @@ def build_sft_batch(batch, processor, model, args, include_answers=True):
         labels[b, answer_positions] = ids[b, answer_positions]
         weight = float(args.runtime_class_loss_weights[int(batch["labels"][b])])
         weights[b, answer_positions] = weight
-        # Match both bare and whitespace-prefixed class tokens (BPE tokenization differs).
+        # 类别词带前导空格时分词可能不同，两种形式都需匹配。
         answer_ids = sequence[length:].tolist()
         class_positions = set()
         for word in (batch["emotions"][b], " " + batch["emotions"][b]):
@@ -652,7 +633,7 @@ def weighted_lm_loss(logits, labels, loss_weights):
     valid = labels[:, 1:].ne(-100)
     if not valid.any():
         raise ValueError("No supervised answer tokens.")
-    # Supports packed answer-only logits and ordinary full-sequence logits.
+    # 兼容仅包含答案位置的 logits 和完整序列的 logits。
     selected = logits if logits.ndim == 2 else logits[:, :-1, :][valid]
     targets = labels[:, 1:][valid]
     weights = loss_weights[:, 1:][valid].float()
@@ -662,8 +643,7 @@ def weighted_lm_loss(logits, labels, loss_weights):
 
 def forward_sft_loss(model, inputs, labels, weights):
     valid = labels[:, 1:].ne(-100)
-    # Project only the hidden states that predict supervised answer tokens.
-    # Exactly the same answer CE; avoids full-vocabulary logits for video/prompt tokens.
+    # 仅对预测答案的隐藏状态计算词表投影，节省显存。
     def select_answer_states(_module, values):
         return (values[0][:, :-1, :][valid],) + values[1:]
     handle = get_qwenvl_model(model).get_output_embeddings().register_forward_pre_hook(select_answer_states)
@@ -671,7 +651,7 @@ def forward_sft_loss(model, inputs, labels, weights):
         output = model(**inputs, use_cache=False, return_dict=True)
         return weighted_lm_loss(output.logits, labels, weights)
     finally:
-        # Generation must always use the unmodified native LM head.
+        # 生成前恢复原有语言模型输出层。
         handle.remove()
 
 
@@ -716,7 +696,7 @@ def build_model_and_processor(args):
         p.requires_grad_(not args.freeze_vision_encoder and not args.eval_only)
     for p in visual.merger.parameters():
         p.requires_grad_(not args.eval_only)
-    # Keep all saved visual weights FP32 on reload, including evaluation.
+    # 恢复检查点时以 FP32 加载视觉权重。
     if args.checkpoint_dir:
         payload = torch.load(Path(args.checkpoint_dir) / "visual.pt", map_location="cpu", weights_only=True)
         if payload["scope"] == "full":
@@ -790,7 +770,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, eval_callback=Non
             did_step = pending == args.grad_accum_steps or step == total_iters
             if did_step:
                 scaler.unscale_(optimizer)
-                # Correctly average an incomplete final accumulation window.
+                # 末组累积步数不足时，按实际步数取平均。
                 if pending < args.grad_accum_steps:
                     for p in params:
                         if p.grad is not None:
@@ -959,7 +939,7 @@ def main():
         args.device = "cuda:0"
     if args.checkpoint_dir:
         metadata = json.loads((Path(args.checkpoint_dir) / "run_config.json").read_text(encoding="utf-8"))
-        # Restore model/input settings while retaining current data and output paths.
+        # 从检查点恢复模型与输入设置，数据和输出路径取自本次命令。
         for key in ("model_name", "revision", "num_frames", "image_size", "sampled_fps", "freeze_vision_encoder"):
             setattr(args, key, metadata["args"][key])
         args.revision = metadata.get("base_commit") or args.revision
