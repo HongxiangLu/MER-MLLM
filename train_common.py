@@ -273,8 +273,8 @@ def compute_metrics_from_confusion(cm):
     }
 
 
-def save_eval_result(output_dir, run_name, checkpoint_label, result, emotions):
-    result_dir = os.path.join(output_dir, run_name.replace("/", "_"), "best_validation")
+def save_eval_result(output_dir, run_name, checkpoint_label, result, emotions, *, split="best_validation"):
+    result_dir = os.path.join(output_dir, run_name.replace("/", "_"), split)
     os.makedirs(result_dir, exist_ok=True)
     size = len(emotions) + 1
     np.save(os.path.join(result_dir, f"confusion_matrix_{size}x{size}.npy"), result["confusion_matrix"])
@@ -287,9 +287,10 @@ def save_eval_result(output_dir, run_name, checkpoint_label, result, emotions):
     with open(os.path.join(result_dir, "predictions.jsonl"), "w", encoding="utf-8") as f:
         for item in result["samples"]:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    identity = (dict(loso=run_name, best_iter=checkpoint_label) if split == "best_validation"
+                else dict(dataset=run_name, split=split, checkpoint=checkpoint_label))
     summary = {
-        "loso": run_name,
-        "best_iter": checkpoint_label,
+        **identity,
         "metrics": result["metrics"],
         "unknown": result["unknown"],
         "num_samples": len(result["targets"]),

@@ -6,11 +6,13 @@ import re
 from pathlib import Path
 
 import numpy as np
-from torch.utils.data import Dataset
+import torch
+from torch.utils.data import DataLoader, Dataset
 
 from train_common import (
     action_units_nouns, add_training_arguments, build_answer_from_template,
-    build_instruction, parse_training_args, prepare_training, read_clip_frames, run_split,
+    build_instruction, build_model_and_processor, collate_fn, evaluate, parse_training_args,
+    prepare_training, read_clip_frames, run_split, save_eval_result,
 )
 
 
@@ -100,21 +102,45 @@ def train(args):
     return run_split(args, "DFME", train_ds, val_ds, EMOTIONS)
 
 
+def evaluate_tests(args, metadata):
+    if metadata.get("class_names") != list(CLASS_NAMES):
+        raise ValueError("测试需要使用 DFME 七分类 checkpoint。")
+    model, processor = build_model_and_processor(args)
+    # 验证时可限制批数，正式测试始终覆盖清单中的全部样本。
+    args.max_eval_batches = 0
+    for split in ("testA", "testB"):
+        labels = read_labels(Path(args.annotation_dir) / f"{split}_dfme_ccac_7class_emolabel_list.txt")
+        dataset = DFMEDataset(args, labels, au_labels=None)
+        loader = DataLoader(dataset, batch_size=args.eval_batch_size, num_workers=args.num_workers,
+                            pin_memory=torch.device(args.device).type == "cuda", collate_fn=collate_fn)
+        result = evaluate(loader, model, processor, args, EMOTIONS, split_name=split)
+        save_eval_result(args.output_dir, "DFME", str(Path(args.checkpoint_dir).resolve()),
+                         result, EMOTIONS, split=split)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", required=True, help="帧目录，结构为 类别/片段/帧图像")
     parser.add_argument("--annotation-dir", required=True, help="MER-CLIP 的 data/dfme 清单目录")
     parser.add_argument("--output-dir", default="./checkpoints/dfme_qwen25vl_au_sft")
+    parser.add_argument("--test-after-training", action="store_true", help="训练结束后用最佳 checkpoint 评估 Test A 和 Test B")
     add_training_arguments(parser)
     parser.set_defaults(best_metric="uf1")
     args = parse_training_args(parser)
+    if args.test_after_training and not args.save_checkpoints:
+        parser.error("--test-after-training 需要保存 checkpoint。")
+    metadata = prepare_training(args)
     if args.eval_only:
-        parser.error("此入口当前用于 DFME 七分类训练。")
-    prepare_training(args)
+        evaluate_tests(args, metadata)
+        return
     result = train(args)
     if args.save_checkpoints:
         checkpoint = Path(args.output_dir) / "DFME" / f"iter_{result['best_iter']}"
         print(f"验证集最佳 checkpoint：{checkpoint}")
+        if args.test_after_training:
+            args.checkpoint_dir = str(checkpoint)
+            args.eval_only = True
+            evaluate_tests(args, prepare_training(args))
 
 
 if __name__ == "__main__":
