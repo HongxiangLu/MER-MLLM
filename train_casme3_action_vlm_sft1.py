@@ -19,7 +19,7 @@ from PIL import Image
 
 from train_common import (
     action_units_nouns, add_training_arguments, au_to_description, build_answer_from_template,
-    build_instruction, compute_metrics_from_confusion, parse_training_args, prepare_training,
+    build_instruction, class_names_by_id, compute_metrics_from_confusion, parse_training_args, prepare_training,
     run_split, set_seed,
 )
 
@@ -71,22 +71,31 @@ CASME3_LOSO = [
 ]
 
 
+# 按提示词中的展示顺序排列，每项包含原标签编号和预测文本中接受的别名。
+EMOTIONS = {
+    "positive": (0, ("happy", "happiness")),
+    "negative": (2, ("disgust", "anger", "angry", "fear", "sad", "sadness")),
+    "surprise": (1, ("surprised",)),
+}
+
+
 def label_to_emotion(label_all):
     if label_all == "happy":
-        return 0, "positive"
+        return EMOTIONS["positive"][0], "positive"
     if label_all == "surprise":
-        return 1, "surprise"
+        return EMOTIONS["surprise"][0], "surprise"
     if label_all in ["disgust", "anger", "fear", "sad"]:
-        return 2, "negative"
+        return EMOTIONS["negative"][0], "negative"
     return None, None
 
 
 def aggregate_saved_results(output_dir):
-    total_cm = np.zeros((4, 4), dtype=np.int64)
+    size = len(EMOTIONS) + 1
+    total_cm = np.zeros((size, size), dtype=np.int64)
     loso_results = []
     for name in sorted(os.listdir(output_dir)):
         result_dir = os.path.join(output_dir, name, "best_validation")
-        cm_path = os.path.join(result_dir, "confusion_matrix_4x4.npy")
+        cm_path = os.path.join(result_dir, f"confusion_matrix_{size}x{size}.npy")
         summary_path = os.path.join(result_dir, "summary.json")
         if not os.path.exists(cm_path):
             continue
@@ -102,30 +111,31 @@ def aggregate_saved_results(output_dir):
                 "loso": name,
                 "best_iter": None,
                 "metrics": compute_metrics_from_confusion(cm),
-                "unknown": int(cm[:3, 3].sum()),
-                "num_samples": int(cm[:3, :].sum()),
+                "unknown": int(cm[:-1, -1].sum()),
+                "num_samples": int(cm[:-1, :].sum()),
             })
 
     total_metrics = compute_metrics_from_confusion(total_cm)
     aggregate_dir = os.path.join(output_dir, "aggregate")
     os.makedirs(aggregate_dir, exist_ok=True)
-    np.save(os.path.join(aggregate_dir, "total_confusion_matrix_4x4.npy"), total_cm)
+    np.save(os.path.join(aggregate_dir, f"total_confusion_matrix_{size}x{size}.npy"), total_cm)
     np.savetxt(
-        os.path.join(aggregate_dir, "total_confusion_matrix_4x4.csv"),
+        os.path.join(aggregate_dir, f"total_confusion_matrix_{size}x{size}.csv"),
         total_cm,
         fmt="%d",
         delimiter=",",
     )
     aggregate_summary = {
         "metrics_from_total_confusion_matrix": total_metrics,
-        "confusion_matrix_labels": ["positive", "surprise", "negative", "unknown_pred"],
+        "confusion_matrix_labels": [*class_names_by_id(EMOTIONS), "unknown_pred"],
         "total_confusion_matrix": total_cm.tolist(),
         "loso_results": loso_results,
     }
     with open(os.path.join(aggregate_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(aggregate_summary, f, indent=2, ensure_ascii=False)
 
-    print("Total confusion_matrix_4x4 rows=true cols=pred [positive,surprise,negative,unknown]:")
+    display_labels = ",".join([*class_names_by_id(EMOTIONS), "unknown"])
+    print(f"Total confusion_matrix_{size}x{size} rows=true cols=pred [{display_labels}]:")
     print(total_cm)
     print(
         f"Overall from saved best CMs: ACC={total_metrics['acc'] * 100:.3f}% "
@@ -300,7 +310,7 @@ def run_one_loso(args, loso_name):
     if not len(val_ds) or (not args.eval_only and not len(train_ds)):
         raise ValueError(f"Empty LOSO split: {loso_name}; train={len(train_ds)} val={len(val_ds)}")
     print(f"Subject {loso_name}: train={len(train_ds)} val={len(val_ds)}", flush=True)
-    return run_split(args, loso_name, train_ds, val_ds)
+    return run_split(args, loso_name, train_ds, val_ds, EMOTIONS)
 
 
 def main():
@@ -323,7 +333,7 @@ def main():
         raise ValueError("Invalid LOSO shard configuration.")
     loso_list = loso_list[args.loso_shard_rank::args.loso_shard_world_size]
     config = dict(arguments=vars(args), loso_subjects=loso_list,
-                  instruction=build_instruction(), au_descriptions=action_units_nouns)
+                  instruction=build_instruction(EMOTIONS), au_descriptions=action_units_nouns)
     print("本次训练或评估配置\n" + json.dumps(config, ensure_ascii=False, indent=2), flush=True)
     all_results = [run_one_loso(args, name) for name in loso_list]
     if not args.worker:

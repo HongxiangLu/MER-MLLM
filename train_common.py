@@ -176,17 +176,13 @@ def au_to_description(label_au):
     return " and ".join(descriptions)
 
 
-def parse_emotion_prediction(text):
+def parse_emotion_prediction(text, emotions):
     """优先解析明确结论，类别缺失或互相矛盾时返回 -1。"""
     text = text.lower().replace("’", "'")
     text = re.sub(r"[*_`]+", "", text)  # 兼容生成答案中的 Markdown 强调。
-    categories = {
-        "positive": 0, "happy": 0, "happiness": 0,
-        "surprise": 1, "surprised": 1,
-        "negative": 2, "disgust": 2, "anger": 2, "angry": 2,
-        "fear": 2, "sad": 2, "sadness": 2,
-    }
-    emotion_pattern = r"\b(?:" + "|".join(categories) + r")\b"
+    categories = {word: index for name, (index, aliases) in emotions.items()
+                  for word in (name, *aliases)}
+    emotion_pattern = r"\b(?:" + "|".join(map(re.escape, categories)) + r")\b"
     # 同时覆盖三种训练模板及 category/label 等常见结论写法。
     conclusion_pattern = (
         r"\b(?:final\s+(?:answer|category|label|classification)|category|label|classification)\s*(?:is\b|:|=)"
@@ -247,17 +243,18 @@ def build_answer_from_template(au_text, emotion, randomize=True):
 
 def compute_metrics_from_confusion(cm):
     cm = np.asarray(cm, dtype=np.float64)
-    class_cm = cm[:3, :3]
-    total = cm[:3, :].sum()
+    # 最后一列是无法解析的预测，计入对应真实类别的漏判。
+    class_cm = cm[:-1, :-1]
+    total = cm[:-1, :].sum()
     correct = np.trace(class_cm)
     acc = correct / max(total, 1.0)
 
     recalls = []
     f1s = []
-    for cls_idx in range(3):
+    for cls_idx in range(len(class_cm)):
         tp = class_cm[cls_idx, cls_idx]
         row_sum = cm[cls_idx, :].sum()
-        col_sum = cm[:3, cls_idx].sum()
+        col_sum = class_cm[:, cls_idx].sum()
         recall = tp / row_sum if row_sum > 0 else 0.0
         precision = tp / col_sum if col_sum > 0 else 0.0
         f1 = 2.0 * precision * recall / (precision + recall) if precision + recall > 0 else 0.0
@@ -275,12 +272,13 @@ def compute_metrics_from_confusion(cm):
     }
 
 
-def save_eval_result(output_dir, loso_name, checkpoint_label, result):
-    result_dir = os.path.join(output_dir, loso_name.replace("/", "_"), "best_validation")
+def save_eval_result(output_dir, run_name, checkpoint_label, result, emotions):
+    result_dir = os.path.join(output_dir, run_name.replace("/", "_"), "best_validation")
     os.makedirs(result_dir, exist_ok=True)
-    np.save(os.path.join(result_dir, "confusion_matrix_4x4.npy"), result["confusion_matrix"])
+    size = len(emotions) + 1
+    np.save(os.path.join(result_dir, f"confusion_matrix_{size}x{size}.npy"), result["confusion_matrix"])
     np.savetxt(
-        os.path.join(result_dir, "confusion_matrix_4x4.csv"),
+        os.path.join(result_dir, f"confusion_matrix_{size}x{size}.csv"),
         result["confusion_matrix"],
         fmt="%d",
         delimiter=",",
@@ -289,18 +287,18 @@ def save_eval_result(output_dir, loso_name, checkpoint_label, result):
         for item in result["samples"]:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
     summary = {
-        "loso": loso_name,
+        "loso": run_name,
         "best_iter": checkpoint_label,
         "metrics": result["metrics"],
         "unknown": result["unknown"],
         "num_samples": len(result["targets"]),
-        "confusion_matrix_labels": ["positive", "surprise", "negative", "unknown_pred"],
+        "confusion_matrix_labels": [*class_names_by_id(emotions), "unknown_pred"],
     }
     with open(os.path.join(result_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, ensure_ascii=False)
 
 
-def compute_class_weights(labels, num_classes=3, power=1.0):
+def compute_class_weights(labels, num_classes, power=1.0):
     counts = np.bincount(labels, minlength=num_classes).astype(np.float64)
     safe_counts = np.maximum(counts, 1.0)
     weights = safe_counts.sum() / (num_classes * safe_counts)
@@ -309,7 +307,7 @@ def compute_class_weights(labels, num_classes=3, power=1.0):
     return counts.astype(np.int64), weights.astype(np.float32)
 
 
-def build_train_sampler(dataset, args):
+def build_train_sampler(dataset, args, class_weights):
     labels = dataset.get_labels()
     if args.max_train_iters > 0:
         num_samples = args.max_train_iters * args.batch_size
@@ -317,7 +315,6 @@ def build_train_sampler(dataset, args):
         num_samples = len(dataset)
 
     if args.balanced_sampling:
-        _, class_weights = compute_class_weights(labels, power=args.class_loss_power)
         sample_weights = torch.tensor([class_weights[label] for label in labels], dtype=torch.double)
         return data.WeightedRandomSampler(sample_weights, num_samples=num_samples, replacement=True)
 
@@ -359,19 +356,25 @@ def collate_fn(batch):
                 sample_ids=[item["sample_id"] for item in batch])
 
 
-def build_instruction():
+def class_names_by_id(emotions):
+    return sorted(emotions, key=lambda name: emotions[name][0])
+
+
+def build_instruction(emotions):
+    names = list(emotions)
+    choices = ", ".join([*names[:-1], "or " + names[-1]])
     return (
         "A complete facial micro-expression clip is provided as sampled video frames. "
         "Describe the facial action. These facial actions correspond to which micro-expression? "
-        "Choose one category: positive, negative, or surprise. "
+        f"Choose one category: {choices}. "
         "First describe the observed facial movements, then state the final category."
     )
 
 
-def make_messages(answer=None):
+def make_messages(instruction, answer=None):
     messages = [{"role": "user", "content": [
         {"type": "video", "video": "already_sampled_clip"},
-        {"type": "text", "text": build_instruction()},
+        {"type": "text", "text": instruction},
     ]}]
     if answer is not None:
         messages.append({"role": "assistant", "content": answer})
@@ -386,8 +389,9 @@ def get_embedding_device(model):
     return get_qwenvl_model(model).get_input_embeddings().weight.device
 
 
-def build_sft_batch(batch, processor, model, args, include_answers=True):
-    prompt = processor.apply_chat_template(make_messages(), tokenize=False, add_generation_prompt=True)
+def build_sft_batch(batch, processor, model, args, emotions, include_answers=True):
+    instruction = build_instruction(emotions)
+    prompt = processor.apply_chat_template(make_messages(instruction), tokenize=False, add_generation_prompt=True)
     prompts = [prompt] * len(batch["videos"])
     common = dict(videos=batch["videos"], fps=args.sampled_fps, padding=True,
                   return_tensors="pt", do_resize=False, input_data_format="channels_last")
@@ -396,7 +400,7 @@ def build_sft_batch(batch, processor, model, args, include_answers=True):
     device = get_embedding_device(model)
     if not include_answers:
         return move_to_device(prompt_inputs, device), None, None
-    texts = [processor.apply_chat_template(make_messages(answer), tokenize=False,
+    texts = [processor.apply_chat_template(make_messages(instruction, answer), tokenize=False,
                                           add_generation_prompt=False) for answer in batch["answers"]]
     inputs = processor(text=texts, **common)
     ids, mask = inputs["input_ids"], inputs["attention_mask"]
@@ -524,8 +528,8 @@ def make_optimizer(model, args):
     return torch.optim.AdamW(groups, weight_decay=args.weight_decay, eps=args.adam_eps)
 
 
-def save_checkpoint(model, processor, args, loso_name, checkpoint_label):
-    path = Path(args.output_dir) / loso_name.replace("/", "_") / str(checkpoint_label)
+def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions):
+    path = Path(args.output_dir) / run_name.replace("/", "_") / str(checkpoint_label)
     path.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(path)
     processor.save_pretrained(path)
@@ -533,13 +537,13 @@ def save_checkpoint(model, processor, args, loso_name, checkpoint_label):
     scope = "merger" if args.freeze_vision_encoder else "full"
     module = visual.merger if scope == "merger" else visual
     torch.save(dict(scope=scope, state_dict={k: v.detach().cpu() for k, v in module.state_dict().items()}), path / "visual.pt")
-    metadata = dict(args=vars(args), loso=loso_name, checkpoint_label=checkpoint_label,
-                    instruction=build_instruction(), au_descriptions=action_units_nouns,
+    metadata = dict(args=vars(args), loso=run_name, checkpoint_label=checkpoint_label,
+                    class_names=class_names_by_id(emotions), instruction=build_instruction(emotions), au_descriptions=action_units_nouns,
                     base_commit=getattr(get_qwenvl_model(model).config, "_commit_hash", None))
     (path / "run_config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
 
-def train_one_epoch(loader, model, processor, optimizer, args, eval_callback=None):
+def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_callback=None):
     model.train()
     optimizer.zero_grad(set_to_none=True)
     scaler = torch.cuda.amp.GradScaler(enabled=torch.device(args.device).type == "cuda" and args.precision == "fp16")
@@ -554,7 +558,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, eval_callback=Non
         last_iter = step
         loss = inputs = labels = weights = None
         try:
-            inputs, labels, weights = build_sft_batch(batch, processor, model, args)
+            inputs, labels, weights = build_sft_batch(batch, processor, model, args, emotions)
             with amp_context(args):
                 loss = forward_sft_loss(model, inputs, labels, weights)
             if not torch.isfinite(loss.detach()):
@@ -617,13 +621,13 @@ def train_one_epoch(loader, model, processor, optimizer, args, eval_callback=Non
 
 
 @torch.no_grad()
-def evaluate(loader, model, processor, args, split_name="val"):
+def evaluate(loader, model, processor, args, emotions, split_name="val"):
     model.eval()
     preds, targets, samples = [], [], []
     for step, batch in enumerate(loader):
         if args.max_eval_batches > 0 and step >= args.max_eval_batches:
             break
-        inputs, _, _ = build_sft_batch(batch, processor, model, args, include_answers=False)
+        inputs, _, _ = build_sft_batch(batch, processor, model, args, emotions, include_answers=False)
         with amp_context(args):
             generated_ids = model.generate(**inputs, max_new_tokens=args.max_new_tokens,
                 do_sample=False, use_cache=True, repetition_penalty=args.repetition_penalty,
@@ -631,7 +635,7 @@ def evaluate(loader, model, processor, args, split_name="val"):
                 pad_token_id=processor.tokenizer.pad_token_id)
         input_len = inputs["input_ids"].shape[1]
         texts = processor.tokenizer.batch_decode(generated_ids[:, input_len:], skip_special_tokens=True)
-        batch_preds = [parse_emotion_prediction(text) for text in texts]
+        batch_preds = [parse_emotion_prediction(text, emotions) for text in texts]
         batch_targets = batch["labels"].tolist()
         preds.extend(batch_preds)
         targets.extend(batch_targets)
@@ -641,15 +645,17 @@ def evaluate(loader, model, processor, args, split_name="val"):
                 print(f"[{split_name}] GT={gt} PRED={pred}\nGT  : {answer}\nPRED: {text}\n", flush=True)
     if not targets:
         raise ValueError("Empty evaluation set.")
-    safe_preds = [pred if pred >= 0 else 3 for pred in preds]
-    cm = confusion_matrix(targets, safe_preds, labels=[0, 1, 2, 3])
+    size = len(emotions) + 1
+    safe_preds = [pred if pred >= 0 else len(emotions) for pred in preds]
+    cm = confusion_matrix(targets, safe_preds, labels=range(size))
     metrics = compute_metrics_from_confusion(cm)
     known_pairs = [(p, t) for p, t in zip(preds, targets) if p >= 0]
     known_acc = accuracy_score([t for _, t in known_pairs], [p for p, _ in known_pairs]) if known_pairs else 0.0
     unknown = sum(p < 0 for p in preds)
     print(f"{split_name}: acc={metrics['acc']*100:.3f}% known_acc={known_acc*100:.3f}% "
           f"UF1={metrics['uf1']*100:.3f}% UAR={metrics['uar']*100:.3f}% unknown={unknown}/{len(preds)}")
-    print("confusion_matrix_4x4 [positive,surprise,negative,unknown]:\n", cm)
+    display_labels = ",".join([*class_names_by_id(emotions), "unknown"])
+    print(f"confusion_matrix_{size}x{size} [{display_labels}]:\n", cm)
     return dict(metrics=metrics, confusion_matrix=cm.astype(np.int64), preds=preds,
                 targets=targets, samples=samples, unknown=int(unknown))
 
@@ -660,8 +666,8 @@ def seed_worker(_):
     np.random.seed(seed)
 
 
-def run_split(args, run_name, train_ds, val_ds):
-    counts, weights = compute_class_weights(train_ds.get_labels(), power=args.class_loss_power)
+def run_split(args, run_name, train_ds, val_ds, emotions):
+    counts, weights = compute_class_weights(train_ds.get_labels(), len(emotions), power=args.class_loss_power)
     args.runtime_class_loss_weights = weights.tolist()
     print("Train counts:", counts.tolist(), "class weights:", weights.tolist(), "balanced sampling:", args.balanced_sampling)
     common = dict(num_workers=args.num_workers, pin_memory=torch.device(args.device).type == "cuda",
@@ -669,12 +675,12 @@ def run_split(args, run_name, train_ds, val_ds):
     val_loader = data.DataLoader(val_ds, batch_size=args.eval_batch_size, shuffle=False, **common)
     model, processor = build_model_and_processor(args)
     if args.eval_only:
-        result = evaluate(val_loader, model, processor, args)
-        save_eval_result(args.output_dir, run_name, "eval_only", result)
+        result = evaluate(val_loader, model, processor, args, emotions)
+        save_eval_result(args.output_dir, run_name, "eval_only", result, emotions)
         del model, processor
         cleanup_cuda()
         return dict(loso=run_name, best_iter="eval_only", **result)
-    sampler = build_train_sampler(train_ds, args)
+    sampler = build_train_sampler(train_ds, args, weights)
     train_loader = data.DataLoader(train_ds, batch_size=args.batch_size, shuffle=sampler is None,
                                    sampler=sampler, **common)
     optimizer = make_optimizer(model, args)
@@ -685,7 +691,7 @@ def run_split(args, run_name, train_ds, val_ds):
 
     def run_eval_at_iter(global_iter, train_loss):
         nonlocal best_result, best_step, bad_evals, last_eval
-        result = evaluate(val_loader, model, processor, args)
+        result = evaluate(val_loader, model, processor, args, emotions)
         last_eval = global_iter
         improved = best_result is None or result["metrics"][args.best_metric] > best_result["metrics"][args.best_metric]
         with log_path.open("a", encoding="utf-8") as stream:
@@ -695,14 +701,14 @@ def run_split(args, run_name, train_ds, val_ds):
             best_result, best_step, bad_evals = result, global_iter, 0
             label = f"iter_{global_iter}"
             if args.save_checkpoints:
-                save_checkpoint(model, processor, args, run_name, label)
-            save_eval_result(args.output_dir, run_name, label, result)
+                save_checkpoint(model, processor, args, run_name, label, emotions)
+            save_eval_result(args.output_dir, run_name, label, result, emotions)
             print(f"new best: {run_name} iter={global_iter} {args.best_metric}={result['metrics'][args.best_metric]:.6f}")
             return args.perfect_val_acc_stop > 0 and result["metrics"]["acc"] >= args.perfect_val_acc_stop
         bad_evals += 1
         return args.early_stop_patience > 0 and bad_evals >= args.early_stop_patience
 
-    train_loss, reason, last_iter = train_one_epoch(train_loader, model, processor, optimizer, args, run_eval_at_iter)
+    train_loss, reason, last_iter = train_one_epoch(train_loader, model, processor, optimizer, args, emotions, run_eval_at_iter)
     if reason == "unstable" and best_result is None:
         raise RuntimeError(f"{run_name}: unstable training before any usable evaluation.")
     if reason == "completed" and last_eval != last_iter:
