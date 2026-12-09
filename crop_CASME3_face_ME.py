@@ -1,6 +1,8 @@
 """根据 CAS(ME)³ 的起止帧标注裁剪微表情片段中的人脸。"""
 import argparse
+import logging
 import os
+from datetime import datetime
 
 import xlrd
 from facenet_pytorch import MTCNN
@@ -30,6 +32,14 @@ def parse_args():
 
 def main():
     args = parse_args()
+    os.makedirs(args.output_dir, exist_ok=True)
+    log_name = f'crop_{datetime.now():%Y%m%d_%H%M%S_%f}.log'
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(levelname)s %(message)s',
+        handlers=[logging.StreamHandler(), logging.FileHandler(os.path.join(args.output_dir, log_name), encoding='utf-8')],
+    )
+    saved_frames = missing_frames = skipped_clips = 0
     mtcnn = MTCNN(keep_all=False, device="cuda")
 
     workbook = xlrd.open_workbook(args.label_file)
@@ -41,6 +51,8 @@ def main():
         image_dir = os.path.join(args.data_root, subject_id, session_id.lower(), 'color')
         onset, offset = int(row[2]), int(row[4])
         if onset == 0:
+            skipped_clips += 1
+            logging.info('跳过 %s/%s，起始帧为 0', subject_id, session_id)
             continue
 
         # 整段复用起始帧的人脸框，保持裁剪区域一致。
@@ -48,6 +60,8 @@ def main():
             image_mode = reference.mode
             faces, _ = mtcnn.detect(reference)
         if faces is None:
+            skipped_clips += 1
+            logging.warning('跳过 %s/%s，第 %d 帧未检测到人脸', subject_id, session_id, onset)
             continue
 
         output_dir = os.path.join(args.output_dir, subject_id, session_id)
@@ -56,10 +70,16 @@ def main():
             frame_name = f'{frame_id}.jpg'
             frame_path = os.path.join(image_dir, frame_name)
             if not os.path.exists(frame_path):
+                missing_frames += 1
+                logging.warning('缺失帧 %s', frame_path)
                 continue
             with Image.open(frame_path) as image, crop_safe(image, faces[0]) as cropped:
                 with cropped.convert(image_mode) as converted:
                     converted.save(os.path.join(output_dir, frame_name))
+            saved_frames += 1
+
+    logging.info('标注片段 %d，跳过 %d，保存帧 %d，缺失帧 %d',
+                 sheet.nrows - 1, skipped_clips, saved_frames, missing_frames)
 
 
 if __name__ == '__main__':
