@@ -68,8 +68,8 @@ def add_training_arguments(p):
     p.add_argument("--lora-rank", type=int, default=8)
     p.add_argument("--lora-alpha", type=int, default=16)
     p.add_argument("--lora-dropout", type=float, default=0.05)
-    p.add_argument("--freeze-vision-encoder", action="store_true",
-                   help="Freeze native vision blocks; the native merger still trains.")
+    p.add_argument("--vision-tuning", choices=("full", "frozen", "lora"), default="full",
+                   help="视觉主干微调方式：全量、冻结或注意力 LoRA。三种模式均训练 merger。")
     p.add_argument("--load-in-4bit", action="store_true",
                    help="Quantize language layers only; requires CUDA and bitsandbytes.")
     p.add_argument("--precision", choices=["auto", "fp32", "bf16", "fp16"], default="auto")
@@ -131,7 +131,7 @@ def prepare_training(args):
     if args.checkpoint_dir:
         metadata = json.loads((Path(args.checkpoint_dir) / "run_config.json").read_text(encoding="utf-8"))
         # 从检查点恢复模型与输入设置，数据和输出路径取自本次命令。
-        for key in ("model_name", "revision", "num_frames", "image_size", "sampled_fps", "freeze_vision_encoder"):
+        for key in ("model_name", "revision", "num_frames", "image_size", "sampled_fps", "vision_tuning"):
             setattr(args, key, metadata["args"][key])
         args.revision = metadata.get("base_commit") or args.revision
         action_units_nouns.clear()
@@ -500,21 +500,19 @@ def build_model_and_processor(args):
     if args.checkpoint_dir:
         model = PeftModel.from_pretrained(base, args.checkpoint_dir, is_trainable=False)
     else:
+        targets = r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)"
+        if args.vision_tuning == "lora":
+            targets += r"|visual\.blocks\.\d+\.attn\.(qkv|proj)"
         model = get_peft_model(base, LoraConfig(task_type=TaskType.CAUSAL_LM,
             r=args.lora_rank, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
-            bias="none", target_modules=r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)"))
+            bias="none", target_modules=targets))
     visual = get_qwenvl_model(model).visual
-    for p in visual.parameters():
-        p.requires_grad_(not args.freeze_vision_encoder and not args.eval_only)
-    for p in visual.merger.parameters():
-        p.requires_grad_(not args.eval_only)
-    # 恢复检查点时以 FP32 加载视觉权重。
+    # PEFT 已冻结原始权重，只需额外启用需要全量训练的部分。
+    module = visual if args.vision_tuning == "full" else visual.merger
+    module.requires_grad_(not args.eval_only)
     if args.checkpoint_dir:
-        payload = torch.load(Path(args.checkpoint_dir) / "visual.pt", map_location="cpu", weights_only=True)
-        if payload["scope"] == "full":
-            visual.float().load_state_dict(payload["state_dict"], strict=True)
-        else:
-            visual.merger.float().load_state_dict(payload["state_dict"], strict=True)
+        state = torch.load(Path(args.checkpoint_dir) / "visual.pt", map_location="cpu", weights_only=True)
+        module.float().load_state_dict(state)
     for p in model.parameters():
         if p.requires_grad:
             p.data = p.data.float()
@@ -545,9 +543,9 @@ def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions
     model.save_pretrained(path)
     processor.save_pretrained(path)
     visual = get_qwenvl_model(model).visual
-    scope = "merger" if args.freeze_vision_encoder else "full"
-    module = visual.merger if scope == "merger" else visual
-    torch.save(dict(scope=scope, state_dict={k: v.detach().cpu() for k, v in module.state_dict().items()}), path / "visual.pt")
+    # 视觉 LoRA 随 PEFT adapter 保存，visual.pt 仅保存全量训练的权重。
+    module = visual if args.vision_tuning == "full" else visual.merger
+    torch.save({k: v.detach().cpu() for k, v in module.state_dict().items()}, path / "visual.pt")
     metadata = dict(args=vars(args), loso=run_name, checkpoint_label=checkpoint_label,
                     class_names=class_names_by_id(emotions), instruction=build_instruction(emotions), au_descriptions=action_units_nouns,
                     base_commit=getattr(get_qwenvl_model(model).config, "_commit_hash", None))
