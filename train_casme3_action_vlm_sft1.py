@@ -206,21 +206,60 @@ def au_to_description(label_au):
 
 
 def parse_emotion_prediction(text):
-    text = text.lower()
-    if "surprise" in text or "surprised" in text:
-        return 1
-    if "positive" in text or "happy" in text or "happiness" in text:
-        return 0
-    if (
-        "negative" in text
-        or "disgust" in text
-        or "anger" in text
-        or "angry" in text
-        or "fear" in text
-        or "sad" in text
-        or "sadness" in text
-    ):
-        return 2
+    """优先解析明确结论，类别缺失或互相矛盾时返回 -1。"""
+    text = text.lower().replace("’", "'")
+    text = re.sub(r"[*_`]+", "", text)  # 兼容生成答案中的 Markdown 强调。
+    categories = {
+        "positive": 0, "happy": 0, "happiness": 0,
+        "surprise": 1, "surprised": 1,
+        "negative": 2, "disgust": 2, "anger": 2, "angry": 2,
+        "fear": 2, "sad": 2, "sadness": 2,
+    }
+    emotion_pattern = r"\b(?:" + "|".join(categories) + r")\b"
+    # 同时覆盖三种训练模板及 category/label 等常见结论写法。
+    conclusion_pattern = (
+        r"\b(?:final\s+(?:answer|category|label|classification)|category|label|classification)\s*(?:is\b|:|=)"
+        r"|\b(?:micro[- ]expression|emotion)\s+is\b"
+        r"|\b(?:this\s+)?pattern\s+corresponds\s+to\b"
+        r"|\b(?:these\s+)?facial\s+movements\s+indicate\b"
+        r"|\bclassified\s+as\b"
+    )
+    # 合并结论标记后的换行，例如 “Final category:\nnegative”，保留其他行的边界。
+    text = re.sub(rf"({conclusion_pattern})[^\S\n]*\n\s*", r"\1 ", text)
+    sentences = re.split(r"[.!?\n]+", text)
+    final_conclusions = []
+    conclusions = []
+    for sentence in sentences:
+        for match in re.finditer(conclusion_pattern, sentence):
+            # 保留紧邻结论动词前的否定，如 “not classified as negative”。
+            negation = re.search(r"\b(?:not|never|\w+n't)\s*$", sentence[:match.start()])
+            fragment = ("not " if negation else "") + sentence[match.end():]
+            if match.group().startswith("final"):
+                final_conclusions.append(fragment)
+            else:
+                conclusions.append(fragment)
+
+    # 有明确结论时只分析结论；否则用全文的唯一类别兜底，兼容简短回答。
+    affirmed, negated = set(), set()
+    for fragment in final_conclusions or conclusions or sentences:
+        # “not only”不表示排除某类，保守记为 unknown。
+        if re.search(r"\bnot\s+only\b", fragment):
+            return -1
+        # 转折会结束前面的否定范围；逗号和 or 不结束否定范围。
+        for clause in re.split(r"\b(?:but|however|yet)\b|;", fragment):
+            for match in re.finditer(emotion_pattern, clause):
+                prefix = clause[:match.start()]
+                is_negated = re.search(
+                    r"\b(?:not|no|never|neither|nor|without|unlikely)\b"
+                    r"|\b(?:\w+)?n't\b|\brather\s+than\b|\binstead\s+of\b",
+                    prefix,
+                )
+                target = negated if is_negated else affirmed
+                target.add(categories[match.group()])
+
+    # 多个候选类别或同类的肯定/否定冲突均不猜测，交由 unknown 计分。
+    if len(affirmed) == 1 and not affirmed.intersection(negated):
+        return affirmed.pop()
     return -1
 
 
