@@ -6,8 +6,8 @@ from pathlib import Path
 from facenet_pytorch import MTCNN
 from PIL import Image
 
-from crop_common import crop_safe
-from dfme_annotations import SPLITS, read_annotations
+from common.crop import crop_safe
+from .annotations import SPLITS, read_annotations
 
 
 def read_onsets(label_file):

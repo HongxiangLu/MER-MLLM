@@ -8,7 +8,7 @@ import xlrd
 from facenet_pytorch import MTCNN
 from PIL import Image
 
-from crop_common import crop_safe
+from common.crop import crop_safe
 
 
 def parse_args():

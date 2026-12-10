@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 import torch.utils.data as data
 
-from train_common import (
+from common.train import (
     action_units_nouns, add_training_arguments, au_to_description, build_answer_from_template,
     build_instruction, class_names_by_id, compute_metrics_from_confusion, parse_training_args, prepare_training,
     read_clip_frames, run_split, set_seed,
@@ -157,7 +157,7 @@ def launch_gpu_workers(args):
     if not args.run_all_loso:
         raise ValueError("--gpu-ids multi-worker launch is intended for --run-all-loso.")
 
-    base_cmd = [sys.executable, os.path.abspath(__file__)]
+    base_cmd = [sys.executable, "-m", "casme3.train"]
     skip_next = False
     passthrough = []
     skip_options = {

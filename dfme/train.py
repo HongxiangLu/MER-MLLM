@@ -9,8 +9,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from dfme_annotations import SPLITS, read_annotations
-from train_common import (
+from .annotations import SPLITS, read_annotations
+from common.train import (
     action_units_nouns, add_training_arguments, build_answer_from_template,
     build_instruction, build_model_and_processor, collate_fn, evaluate, parse_training_args,
     prepare_training, read_clip_frames, run_split, save_eval_result,
