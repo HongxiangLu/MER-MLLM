@@ -10,13 +10,6 @@ from common.crop import crop_safe
 from .annotations import SPLITS, read_annotations
 
 
-def read_onsets(label_file):
-    import pandas as pd
-
-    rows = pd.read_excel(label_file, usecols=["Filename", "OnsetFrame"])
-    return {str(row.Filename).strip(): int(row.OnsetFrame) for row in rows.itertuples()}
-
-
 def crop_clip(detector, source, target, onset):
     paths = sorted(
         (p for p in source.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}),
@@ -24,16 +17,14 @@ def crop_clip(detector, source, target, onset):
     )
     if not paths:
         raise FileNotFoundError(f"片段目录没有图像帧：{source}")
-    reference = paths[0]
-    if onset is not None:
-        # 原始帧号可能补零，也可能带有文件名前缀。
-        for path in paths:
-            numbers = re.findall(r"\d+", path.stem)
-            if numbers and int(numbers[-1]) == onset:
-                reference = path
-                break
-        else:
-            raise FileNotFoundError(f"{source} 缺少标注起始帧 {onset}")
+    # 原始帧号可能补零，也可能带有文件名前缀。
+    for path in paths:
+        numbers = re.findall(r"\d+", path.stem)
+        if numbers and int(numbers[-1]) == onset:
+            reference = path
+            break
+    else:
+        raise FileNotFoundError(f"{source} 缺少标注起始帧 {onset}")
 
     with Image.open(reference) as image, image.convert("RGB") as rgb:
         faces, _ = detector.detect(rgb)
@@ -47,34 +38,10 @@ def crop_clip(detector, source, target, onset):
     return len(paths)
 
 
-def read_manifest(manifest, onsets, source_root):
-    for line in manifest.read_text(encoding="utf-8-sig").splitlines():
-        if not line.strip():
-            continue
-        clip = Path(line.rsplit(maxsplit=1)[0])
-        if clip.is_absolute() or clip.anchor or ".." in clip.parts or len(clip.parts) != 2:
-            raise ValueError(f"清单中的片段路径应为 类别/片段名：{clip}")
-        source = source_root / clip
-        if not source.is_dir():
-            source = source_root / clip.name
-        yield source, clip, onsets[clip.name] if onsets is not None else None
-
-
-def crop_split(detector, output_root, clips, name):
-    frames = count = 0
-    for source, clip, onset in clips:
-        frames += crop_clip(detector, source, output_root / clip, onset)
-        count += 1
-    print(f"{name}：已裁剪 {count} 个片段，共 {frames} 帧。", flush=True)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, required=True, help="原始帧根目录，官方数据包含 train_data、test_data_A 和 test_data_B")
-    inputs = parser.add_mutually_exclusive_group(required=True)
-    inputs.add_argument("--annotation-dir", type=Path, help="存放三份 DFME 官方 Excel 标注的目录")
-    inputs.add_argument("--clip-list", type=Path, nargs="+", help="一个或多个 MER-CLIP 情绪清单")
-    parser.add_argument("--label-file", type=Path, help="配合 --clip-list 提供起始帧标注，省略时取片段首帧")
+    parser.add_argument("--annotation-dir", type=Path, required=True, help="存放三份 DFME 官方 Excel 标注的目录")
     parser.add_argument("--output-dir", type=Path, required=True, help="独立的裁剪输出根目录")
     parser.add_argument("--device", default="cuda", help="MTCNN 运行设备，例如 cuda 或 cpu")
     args = parser.parse_args()
@@ -84,15 +51,12 @@ def main():
         parser.error("输入与输出根目录须相互独立，以免覆盖原始帧。")
 
     detector = MTCNN(keep_all=False, device=args.device)
-    if args.annotation_dir:
-        for split, (_, filename) in SPLITS.items():
-            clips = ((source_root / clip, clip, row.OnsetFrame)
-                     for clip, row in read_annotations(args.annotation_dir, split))
-            crop_split(detector, output_root, clips, filename)
-    else:
-        onsets = read_onsets(args.label_file) if args.label_file else None
-        for manifest in args.clip_list:
-            crop_split(detector, output_root, read_manifest(manifest, onsets, source_root), manifest.name)
+    for split, (_, filename) in SPLITS.items():
+        frames = count = 0
+        for clip, row in read_annotations(args.annotation_dir, split):
+            frames += crop_clip(detector, source_root / clip, output_root / clip, row.OnsetFrame)
+            count += 1
+        print(f"{filename}：已裁剪 {count} 个片段，共 {frames} 帧。", flush=True)
 
 
 if __name__ == "__main__":

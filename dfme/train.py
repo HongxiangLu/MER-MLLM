@@ -1,4 +1,4 @@
-"""按 CCAC 固定划分训练 DFME 七分类模型，支持官方 Excel 标注和 MER-CLIP 清单。"""
+"""按 DFME 官方标注和 CCAC 固定划分训练七分类模型。"""
 import argparse
 import json
 import random
@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from .annotations import SPLITS, read_annotations
+from .annotations import read_annotations
 from common.train import (
     action_units_nouns, add_training_arguments, build_answer_from_template,
     build_instruction, build_model_and_processor, collate_fn, evaluate, parse_training_args,
@@ -29,14 +29,6 @@ EMOTIONS = {
 CLASS_NAMES = tuple(EMOTIONS)
 
 
-def read_labels(path):
-    labels = {}
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        clip, label = line.rsplit(maxsplit=1)
-        labels[clip] = int(label)
-    return labels
-
-
 def describe_aus(value):
     descriptions = []
     for token in value.split("+"):
@@ -50,28 +42,12 @@ def describe_aus(value):
 
 
 def read_split(args, split):
-    directory = Path(args.annotation_dir)
-    manifest = directory / f"{split}_dfme_ccac_7class_emolabel_list.txt"
-    if (directory / SPLITS[split][1]).is_file() or not manifest.is_file():
-        if split == "train" and not args.au_description_json:
-            # 官方标注还包含动作描述符 AD31、AD38、AD39 和头部动作 M57、M58。
-            action_units_nouns.update({31: "clenched jaw", 39: "compressed nostrils",
-                                       57: "forward head movement", 58: "backward head movement"})
-        return [(clip, row.Subject, row.EmotionId, describe_aus(row.AU) if split == "train" else None)
-                for clip, row in read_annotations(directory, split)]
-
-    # MER-CLIP 清单用一个整数表示整组 AU，其描述按行存放。
-    labels = read_labels(manifest)
-    au_labels = {}
-    if split == "train":
-        au_labels = read_labels(directory / "train_dfme_ccac_AUlabel_list.txt")
-        if not args.au_description_json:
-            descriptions = (directory / "AUlabel_map.txt").read_text(encoding="utf-8-sig").splitlines()
-            action_units_nouns.clear()
-            action_units_nouns.update(enumerate(descriptions))
-    return [(clip, Path(clip).name.split("-", 1)[0], label,
-             action_units_nouns[au_labels[clip]] if split == "train" else None)
-            for clip, label in labels.items()]
+    if split == "train" and not args.au_description_json:
+        # 官方标注还包含动作描述符 AD31、AD38、AD39 和头部动作 M57、M58。
+        action_units_nouns.update({31: "clenched jaw", 39: "compressed nostrils",
+                                   57: "forward head movement", 58: "backward head movement"})
+    return [(clip, row.Subject, row.EmotionId, describe_aus(row.AU) if split == "train" else None)
+            for clip, row in read_annotations(args.annotation_dir, split)]
 
 
 def split_train_subjects(rows):
@@ -134,7 +110,7 @@ def evaluate_tests(args, metadata):
     if metadata.get("class_names") != list(CLASS_NAMES):
         raise ValueError("测试需要使用 DFME 七分类 checkpoint。")
     model, processor = build_model_and_processor(args)
-    # 验证时可限制批数，正式测试始终覆盖清单中的全部样本。
+    # 验证时可限制批数，正式测试覆盖对应标注表中的全部样本。
     args.max_eval_batches = 0
     for split in ("testA", "testB"):
         dataset = DFMEDataset(args, read_split(args, split))
@@ -148,7 +124,7 @@ def evaluate_tests(args, metadata):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", required=True, help="帧根目录，官方数据按 划分/片段/帧图像 存放")
-    parser.add_argument("--annotation-dir", required=True, help="存放三份官方 Excel 标注或 MER-CLIP 清单的目录")
+    parser.add_argument("--annotation-dir", required=True, help="存放三份 DFME 官方 Excel 标注的目录")
     parser.add_argument("--output-dir", default="./checkpoints/dfme_qwen25vl_au_sft")
     parser.add_argument("--test-after-training", action="store_true", help="训练结束后用最佳 checkpoint 评估 Test A 和 Test B")
     add_training_arguments(parser)
