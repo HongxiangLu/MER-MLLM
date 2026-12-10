@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -150,6 +151,18 @@ def prepare_training(args):
     if device.type != "cuda" and args.precision == "fp16":
         raise ValueError("Use fp32 or bf16 on CPU.")
     set_seed(args.seed)
+    runtime = {
+        "python_executable": sys.executable,
+        "working_directory": os.getcwd(),
+        "torch_version": str(torch.__version__),
+        "torch_cuda_version": torch.version.cuda,
+        "effective_batch_size": args.batch_size * args.grad_accum_steps,
+        "environment": {name: os.environ.get(name) for name in (
+            "CUDA_VISIBLE_DEVICES", "PYTORCH_CUDA_ALLOC_CONF", "HF_HOME",
+            "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE",
+        )},
+    }
+    print("运行信息\n" + json.dumps(runtime, ensure_ascii=False, indent=2), flush=True)
     return metadata
 
 
