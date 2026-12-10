@@ -1,4 +1,4 @@
-"""按 MER-CLIP 的 DFME 清单离线裁脸，保留片段路径与原始帧名。"""
+"""按 DFME 标注在起始帧检测人脸，整段共用裁剪框并保留原始帧名。"""
 import argparse
 import re
 from pathlib import Path
@@ -7,6 +7,7 @@ from facenet_pytorch import MTCNN
 from PIL import Image
 
 from crop_common import crop_safe
+from dfme_annotations import SPLITS, read_annotations
 
 
 def read_onsets(label_file):
@@ -46,11 +47,34 @@ def crop_clip(detector, source, target, onset):
     return len(paths)
 
 
+def read_manifest(manifest, onsets, source_root):
+    for line in manifest.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip():
+            continue
+        clip = Path(line.rsplit(maxsplit=1)[0])
+        if clip.is_absolute() or clip.anchor or ".." in clip.parts or len(clip.parts) != 2:
+            raise ValueError(f"清单中的片段路径应为 类别/片段名：{clip}")
+        source = source_root / clip
+        if not source.is_dir():
+            source = source_root / clip.name
+        yield source, clip, onsets[clip.name] if onsets is not None else None
+
+
+def crop_split(detector, output_root, clips, name):
+    frames = count = 0
+    for source, clip, onset in clips:
+        frames += crop_clip(detector, source, output_root / clip, onset)
+        count += 1
+    print(f"{name}：已裁剪 {count} 个片段，共 {frames} 帧。", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-root", type=Path, required=True, help="原始帧根目录，包含片段目录或类别/片段目录")
-    parser.add_argument("--clip-list", type=Path, nargs="+", required=True, help="一个或多个 MER-CLIP 情绪清单")
-    parser.add_argument("--label-file", type=Path, help="含 Filename、OnsetFrame 的 coding.xlsx；省略时取片段首帧")
+    parser.add_argument("--data-root", type=Path, required=True, help="原始帧根目录，官方数据包含 train_data、test_data_A 和 test_data_B")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--annotation-dir", type=Path, help="存放三份 DFME 官方 Excel 标注的目录")
+    inputs.add_argument("--clip-list", type=Path, nargs="+", help="一个或多个 MER-CLIP 情绪清单")
+    parser.add_argument("--label-file", type=Path, help="配合 --clip-list 提供起始帧标注，省略时取片段首帧")
     parser.add_argument("--output-dir", type=Path, required=True, help="独立的裁剪输出根目录")
     parser.add_argument("--device", default="cuda", help="MTCNN 运行设备，例如 cuda 或 cpu")
     args = parser.parse_args()
@@ -59,23 +83,16 @@ def main():
     if output_root.is_relative_to(source_root) or source_root.is_relative_to(output_root):
         parser.error("输入与输出根目录须相互独立，以免覆盖原始帧。")
 
-    onsets = read_onsets(args.label_file) if args.label_file else None
     detector = MTCNN(keep_all=False, device=args.device)
-    for manifest in args.clip_list:
-        frames = clips = 0
-        for line in manifest.read_text(encoding="utf-8-sig").splitlines():
-            if not line.strip():
-                continue
-            clip = Path(line.rsplit(maxsplit=1)[0])
-            if clip.is_absolute() or clip.anchor or ".." in clip.parts or len(clip.parts) != 2:
-                raise ValueError(f"清单中的片段路径应为 类别/片段名：{clip}")
-            source = source_root / clip
-            if not source.is_dir():
-                source = source_root / clip.name
-            onset = onsets[clip.name] if onsets is not None else None
-            frames += crop_clip(detector, source, output_root / clip, onset)
-            clips += 1
-        print(f"{manifest.name}：已裁剪 {clips} 个片段，共 {frames} 帧。", flush=True)
+    if args.annotation_dir:
+        for split, (_, filename) in SPLITS.items():
+            clips = ((source_root / clip, clip, row.OnsetFrame)
+                     for clip, row in read_annotations(args.annotation_dir, split))
+            crop_split(detector, output_root, clips, filename)
+    else:
+        onsets = read_onsets(args.label_file) if args.label_file else None
+        for manifest in args.clip_list:
+            crop_split(detector, output_root, read_manifest(manifest, onsets, source_root), manifest.name)
 
 
 if __name__ == "__main__":
