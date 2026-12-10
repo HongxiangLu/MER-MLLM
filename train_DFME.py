@@ -1,4 +1,4 @@
-"""按 CCAC 固定划分训练 DFME 七分类模型，使用 MER-CLIP 的样本和 AU 清单。"""
+"""按 CCAC 固定划分训练 DFME 七分类模型，支持官方 Excel 标注和 MER-CLIP 清单。"""
 import argparse
 import json
 import random
@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from dfme_annotations import SPLITS, read_annotations
 from train_common import (
     action_units_nouns, add_training_arguments, build_answer_from_template,
     build_instruction, build_model_and_processor, collate_fn, evaluate, parse_training_args,
@@ -36,15 +37,51 @@ def read_labels(path):
     return labels
 
 
-def split_train_subjects(labels):
+def describe_aus(value):
+    descriptions = []
+    for token in value.split("+"):
+        prefix, number = re.fullmatch(r"([A-Z]*)(\d+)", token).groups()
+        description = action_units_nouns[int(number)]
+        if prefix in ("L", "R"):
+            side = "left" if prefix == "L" else "right"
+            description = f"{description} on the {side}"
+        descriptions.append(description)
+    return " and ".join(descriptions)
+
+
+def read_split(args, split):
+    directory = Path(args.annotation_dir)
+    manifest = directory / f"{split}_dfme_ccac_7class_emolabel_list.txt"
+    if (directory / SPLITS[split][1]).is_file() or not manifest.is_file():
+        if split == "train" and not args.au_description_json:
+            # 官方标注还包含动作描述符 AD31、AD38、AD39 和头部动作 M57、M58。
+            action_units_nouns.update({31: "clenched jaw", 39: "compressed nostrils",
+                                       57: "forward head movement", 58: "backward head movement"})
+        return [(clip, row.Subject, row.EmotionId, describe_aus(row.AU) if split == "train" else None)
+                for clip, row in read_annotations(directory, split)]
+
+    # MER-CLIP 清单用一个整数表示整组 AU，其描述按行存放。
+    labels = read_labels(manifest)
+    au_labels = {}
+    if split == "train":
+        au_labels = read_labels(directory / "train_dfme_ccac_AUlabel_list.txt")
+        if not args.au_description_json:
+            descriptions = (directory / "AUlabel_map.txt").read_text(encoding="utf-8-sig").splitlines()
+            action_units_nouns.clear()
+            action_units_nouns.update(enumerate(descriptions))
+    return [(clip, Path(clip).name.split("-", 1)[0], label,
+             action_units_nouns[au_labels[clip]] if split == "train" else None)
+            for clip, label in labels.items()]
+
+
+def split_train_subjects(rows):
     # 固定划分独立于训练随机种子，便于跨实验沿用同一组验证被试。
-    subjects = {clip: Path(clip).name.split("-", 1)[0] for clip in labels}
-    unique = sorted(set(subjects.values()))
-    if len(unique) < 2:
+    subjects = sorted({subject for _, subject, _, _ in rows})
+    if len(subjects) < 2:
         raise ValueError("按被试划分训练集与验证集至少需要两名被试。")
-    held_out = set(random.Random(42).sample(unique, max(1, round(len(unique) * 0.1))))
-    train = {clip: label for clip, label in labels.items() if subjects[clip] not in held_out}
-    val = {clip: label for clip, label in labels.items() if subjects[clip] in held_out}
+    held_out = set(random.Random(42).sample(subjects, max(1, round(len(subjects) * 0.1))))
+    train = [row for row in rows if row[1] not in held_out]
+    val = [row for row in rows if row[1] in held_out]
     return train, val, sorted(held_out)
 
 
@@ -60,13 +97,12 @@ def sample_frames(directory, count):
 
 
 class DFMEDataset(Dataset):
-    def __init__(self, args, labels, au_labels, training=False):
+    def __init__(self, args, rows, training=False):
         self.image_size = args.image_size
         self.training = training
         self.samples = []
-        for clip, label in labels.items():
+        for clip, _, label, au_text in rows:
             paths = sample_frames(Path(args.data_root) / clip, args.num_frames)
-            au_text = action_units_nouns[au_labels[clip]] if au_labels is not None else None
             self.samples.append((clip, label, paths, au_text))
 
     def __len__(self):
@@ -85,20 +121,12 @@ class DFMEDataset(Dataset):
 
 
 def train(args):
-    annotation_dir = Path(args.annotation_dir)
-    labels = read_labels(annotation_dir / "train_dfme_ccac_7class_emolabel_list.txt")
-    au_labels = read_labels(annotation_dir / "train_dfme_ccac_AUlabel_list.txt")
-    if not args.au_description_json:
-        # 每行是一组动作的文字描述，清单中的编号从 0 开始。
-        descriptions = (annotation_dir / "AUlabel_map.txt").read_text(encoding="utf-8-sig").splitlines()
-        action_units_nouns.clear()
-        action_units_nouns.update(enumerate(descriptions))
-    train_labels, val_labels, args.val_subjects = split_train_subjects(labels)
-    print(f"DFME 训练样本 {len(train_labels)}，验证样本 {len(val_labels)}")
+    train_rows, val_rows, args.val_subjects = split_train_subjects(read_split(args, "train"))
+    print(f"DFME 训练样本 {len(train_rows)}，验证样本 {len(val_rows)}")
     print(json.dumps(dict(arguments=vars(args), instruction=build_instruction(EMOTIONS)),
                      ensure_ascii=False, indent=2), flush=True)
-    train_ds = DFMEDataset(args, train_labels, au_labels, training=True)
-    val_ds = DFMEDataset(args, val_labels, au_labels)
+    train_ds = DFMEDataset(args, train_rows, training=True)
+    val_ds = DFMEDataset(args, val_rows)
     return run_split(args, "DFME", train_ds, val_ds, EMOTIONS)
 
 
@@ -109,8 +137,7 @@ def evaluate_tests(args, metadata):
     # 验证时可限制批数，正式测试始终覆盖清单中的全部样本。
     args.max_eval_batches = 0
     for split in ("testA", "testB"):
-        labels = read_labels(Path(args.annotation_dir) / f"{split}_dfme_ccac_7class_emolabel_list.txt")
-        dataset = DFMEDataset(args, labels, au_labels=None)
+        dataset = DFMEDataset(args, read_split(args, split))
         loader = DataLoader(dataset, batch_size=args.eval_batch_size, num_workers=args.num_workers,
                             pin_memory=torch.device(args.device).type == "cuda", collate_fn=collate_fn)
         result = evaluate(loader, model, processor, args, EMOTIONS, split_name=split)
@@ -120,8 +147,8 @@ def evaluate_tests(args, metadata):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-root", required=True, help="帧目录，结构为 类别/片段/帧图像")
-    parser.add_argument("--annotation-dir", required=True, help="MER-CLIP 的 data/dfme 清单目录")
+    parser.add_argument("--data-root", required=True, help="帧根目录，官方数据按 划分/片段/帧图像 存放")
+    parser.add_argument("--annotation-dir", required=True, help="存放三份官方 Excel 标注或 MER-CLIP 清单的目录")
     parser.add_argument("--output-dir", default="./checkpoints/dfme_qwen25vl_au_sft")
     parser.add_argument("--test-after-training", action="store_true", help="训练结束后用最佳 checkpoint 评估 Test A 和 Test B")
     add_training_arguments(parser)
