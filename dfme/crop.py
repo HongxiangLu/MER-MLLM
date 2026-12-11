@@ -39,9 +39,12 @@ def crop_clip(detector, source, target, onset):
 
 
 def main():
+    split_names = {"train": "train", "test_a": "testA", "test_b": "testB"}
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--split", nargs="+", choices=tuple(split_names), default=list(split_names),
+                        help="选择一个或多个划分，默认裁剪全部划分")
     parser.add_argument("--data-root", type=Path, required=True, help="原始帧根目录，官方数据包含 train_data、test_data_A 和 test_data_B")
-    parser.add_argument("--annotation-dir", type=Path, required=True, help="存放三份 DFME 官方 Excel 标注的目录")
+    parser.add_argument("--annotation-dir", type=Path, required=True, help="存放所选划分官方 Excel 标注的目录")
     parser.add_argument("--output-dir", type=Path, required=True, help="独立的裁剪输出根目录")
     parser.add_argument("--device", default="cuda", help="MTCNN 运行设备，例如 cuda 或 cpu")
     args = parser.parse_args()
@@ -51,7 +54,9 @@ def main():
         parser.error("输入与输出根目录须相互独立，以免覆盖原始帧。")
 
     detector = MTCNN(keep_all=False, device=args.device)
-    for split, (_, filename) in SPLITS.items():
+    for name in dict.fromkeys(args.split):
+        split = split_names[name]
+        _, filename = SPLITS[split]
         frames = count = 0
         for clip, row in read_annotations(args.annotation_dir, split):
             frames += crop_clip(detector, source_root / clip, output_root / clip, row.OnsetFrame)
