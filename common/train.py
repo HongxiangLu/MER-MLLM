@@ -5,7 +5,6 @@ import gc
 import json
 import os
 import random
-import re
 import sys
 from pathlib import Path
 
@@ -14,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.utils.data as data
 from PIL import Image
-from sklearn.metrics import accuracy_score, confusion_matrix
+from sklearn.metrics import confusion_matrix
 
 from .model import build_model_and_processor
 
@@ -120,72 +119,19 @@ def prepare_training(args):
     return metadata
 
 
-def parse_emotion_prediction(text, emotions):
-    """优先解析明确结论，类别缺失或互相矛盾时返回 -1。"""
-    text = text.lower().replace("’", "'")
-    text = re.sub(r"[*_`]+", "", text)  # 兼容生成答案中的 Markdown 强调。
-    categories = {name: index for index, name in enumerate(emotions)}
-    emotion_pattern = r"\b(?:" + "|".join(map(re.escape, categories)) + r")\b"
-    conclusion_pattern = (
-        r"\b(?:final\s+(?:answer|category|label|classification)|category|label|classification)\s*(?:is\b|:|=)"
-        r"|\b(?:micro[- ]expression|emotion)\s+is\b"
-        r"|\b(?:this\s+)?pattern\s+corresponds\s+to\b"
-        r"|\b(?:these\s+)?facial\s+movements\s+indicate\b"
-        r"|\bclassified\s+as\b"
-    )
-    # 合并结论标记后的换行，例如 “Final category:\nnegative”，保留其他行的边界。
-    text = re.sub(rf"({conclusion_pattern})[^\S\n]*\n\s*", r"\1 ", text)
-    sentences = re.split(r"[.!?\n]+", text)
-    final_conclusions = []
-    conclusions = []
-    for sentence in sentences:
-        for match in re.finditer(conclusion_pattern, sentence):
-            # 保留紧邻结论动词前的否定，如 “not classified as negative”。
-            negation = re.search(r"\b(?:not|never|\w+n't)\s*$", sentence[:match.start()])
-            fragment = ("not " if negation else "") + sentence[match.end():]
-            if match.group().startswith("final"):
-                final_conclusions.append(fragment)
-            else:
-                conclusions.append(fragment)
-
-    # 有明确结论时只分析结论；否则用全文的唯一类别兜底，兼容简短回答。
-    affirmed, negated = set(), set()
-    for fragment in final_conclusions or conclusions or sentences:
-        # “not only”不表示排除某类，保守记为 unknown。
-        if re.search(r"\bnot\s+only\b", fragment):
-            return -1
-        # 转折会结束前面的否定范围；逗号和 or 不结束否定范围。
-        for clause in re.split(r"\b(?:but|however|yet)\b|;", fragment):
-            for match in re.finditer(emotion_pattern, clause):
-                prefix = clause[:match.start()]
-                is_negated = re.search(
-                    r"\b(?:not|no|never|neither|nor|without|unlikely)\b"
-                    r"|\b(?:\w+)?n't\b|\brather\s+than\b|\binstead\s+of\b",
-                    prefix,
-                )
-                target = negated if is_negated else affirmed
-                target.add(categories[match.group()])
-
-    # 多个候选类别或同类的肯定/否定冲突均不猜测，交由 unknown 计分。
-    if len(affirmed) == 1 and not affirmed.intersection(negated):
-        return affirmed.pop()
-    return -1
-
-
 def compute_metrics_from_confusion(cm):
     cm = np.asarray(cm, dtype=np.float64)
-    # 最后一列是无法解析的预测，计入对应真实类别的漏判。
-    class_cm = cm[:-1, :-1]
-    total = cm[:-1, :].sum()
-    correct = np.trace(class_cm)
+    total = cm.sum()
+    correct = np.trace(cm)
     acc = correct / max(total, 1.0)
 
     recalls = []
     f1s = []
-    for cls_idx in range(len(class_cm)):
-        tp = class_cm[cls_idx, cls_idx]
+    # 行对应真实类别，列对应预测类别。
+    for cls_idx in range(len(cm)):
+        tp = cm[cls_idx, cls_idx]
         row_sum = cm[cls_idx, :].sum()
-        col_sum = class_cm[:, cls_idx].sum()
+        col_sum = cm[:, cls_idx].sum()
         recall = tp / row_sum if row_sum > 0 else 0.0
         precision = tp / col_sum if col_sum > 0 else 0.0
         f1 = 2.0 * precision * recall / (precision + recall) if precision + recall > 0 else 0.0
@@ -206,7 +152,7 @@ def compute_metrics_from_confusion(cm):
 def save_eval_result(output_dir, run_name, checkpoint_label, result, emotions, *, split="best_validation"):
     result_dir = os.path.join(output_dir, run_name.replace("/", "_"), split)
     os.makedirs(result_dir, exist_ok=True)
-    size = len(emotions) + 1
+    size = len(emotions)
     np.save(os.path.join(result_dir, f"confusion_matrix_{size}x{size}.npy"), result["confusion_matrix"])
     np.savetxt(
         os.path.join(result_dir, f"confusion_matrix_{size}x{size}.csv"),
@@ -222,9 +168,8 @@ def save_eval_result(output_dir, run_name, checkpoint_label, result, emotions, *
     summary = {
         **identity,
         "metrics": result["metrics"],
-        "unknown": result["unknown"],
         "num_samples": len(result["targets"]),
-        "confusion_matrix_labels": [*emotions, "unknown_pred"],
+        "confusion_matrix_labels": list(emotions),
     }
     with open(os.path.join(result_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, ensure_ascii=False)
@@ -409,19 +354,16 @@ def evaluate(loader, model, processor, args, emotions, split_name="val"):
                 print(f"[{split_name}] GT={gt} PRED={pred}", flush=True)
     if not targets:
         raise ValueError("Empty evaluation set.")
-    size = len(emotions) + 1
-    safe_preds = [pred if pred >= 0 else len(emotions) for pred in preds]
-    cm = confusion_matrix(targets, safe_preds, labels=range(size))
+    # 固定类别顺序，确保单折缺少某个类别时矩阵维度不变。
+    size = len(emotions)
+    cm = confusion_matrix(targets, preds, labels=range(size))
     metrics = compute_metrics_from_confusion(cm)
-    known_pairs = [(p, t) for p, t in zip(preds, targets) if p >= 0]
-    known_acc = accuracy_score([t for _, t in known_pairs], [p for p, _ in known_pairs]) if known_pairs else 0.0
-    unknown = sum(p < 0 for p in preds)
-    print(f"{split_name}: acc={metrics['acc']*100:.3f}% known_acc={known_acc*100:.3f}% "
-          f"UF1={metrics['uf1']*100:.3f}% UAR={metrics['uar']*100:.3f}% unknown={unknown}/{len(preds)}")
-    display_labels = ",".join([*emotions, "unknown"])
+    print(f"{split_name}: acc={metrics['acc']*100:.3f}% "
+          f"UF1={metrics['uf1']*100:.3f}% UAR={metrics['uar']*100:.3f}%")
+    display_labels = ",".join(emotions)
     print(f"confusion_matrix_{size}x{size} [{display_labels}]:\n", cm)
     return dict(metrics=metrics, confusion_matrix=cm.astype(np.int64), preds=preds,
-                targets=targets, samples=samples, unknown=int(unknown))
+                targets=targets, samples=samples)
 
 
 def seed_worker(_):
@@ -478,7 +420,7 @@ def run_split(args, run_name, train_ds, val_ds, emotions):
         run_eval_at_iter(last_iter, train_loss)
     print(f"Finished {run_name}: stop={reason} best_iter={best_step}")
     result = dict(loso=run_name, best_iter=best_step, metrics=best_result["metrics"],
-                  confusion_matrix=best_result["confusion_matrix"], unknown=best_result["unknown"],
+                  confusion_matrix=best_result["confusion_matrix"],
                   num_samples=len(best_result["targets"]))
     del model, processor, optimizer, train_loader, val_loader
     cleanup_cuda()

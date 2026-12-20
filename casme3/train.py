@@ -71,7 +71,7 @@ LABELS = {"happy": 0, "surprise": 1, "disgust": 2, "anger": 2, "fear": 2, "sad":
 
 
 def aggregate_saved_results(output_dir):
-    size = len(CLASS_NAMES) + 1
+    size = len(CLASS_NAMES)
     total_cm = np.zeros((size, size), dtype=np.int64)
     loso_results = []
     for name in sorted(os.listdir(output_dir)):
@@ -92,10 +92,10 @@ def aggregate_saved_results(output_dir):
                 "loso": name,
                 "best_iter": None,
                 "metrics": compute_metrics_from_confusion(cm),
-                "unknown": int(cm[:-1, -1].sum()),
-                "num_samples": int(cm[:-1, :].sum()),
+                "num_samples": int(cm.sum()),
             })
 
+    # 先合并各折的混淆矩阵，再计算总体指标。
     total_metrics = compute_metrics_from_confusion(total_cm)
     aggregate_dir = os.path.join(output_dir, "aggregate")
     os.makedirs(aggregate_dir, exist_ok=True)
@@ -108,14 +108,14 @@ def aggregate_saved_results(output_dir):
     )
     aggregate_summary = {
         "metrics_from_total_confusion_matrix": total_metrics,
-        "confusion_matrix_labels": [*CLASS_NAMES, "unknown_pred"],
+        "confusion_matrix_labels": list(CLASS_NAMES),
         "total_confusion_matrix": total_cm.tolist(),
         "loso_results": loso_results,
     }
     with open(os.path.join(aggregate_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(aggregate_summary, f, indent=2, ensure_ascii=False)
 
-    display_labels = ",".join([*CLASS_NAMES, "unknown"])
+    display_labels = ",".join(CLASS_NAMES)
     print(f"Total confusion_matrix_{size}x{size} rows=true cols=pred [{display_labels}]:")
     print(total_cm)
     print(
