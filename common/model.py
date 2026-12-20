@@ -5,7 +5,6 @@ from pathlib import Path
 
 import torch
 from accelerate import init_empty_weights
-from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors import safe_open
 from torch import nn
 from transformers import Qwen2VLImageProcessor
@@ -15,7 +14,7 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, cached_file
 
 
 class SpatialMeanPool(nn.Module):
-    """每组相邻的空间块取均值，保留 Qwen 还原窗口顺序所需的分组。"""
+    """对相邻空间块分组取均值，使输出与 Qwen 的窗口还原索引对应。"""
 
     def __init__(self, group_size):
         super().__init__()
@@ -37,7 +36,7 @@ def load_vision_encoder(model_name, revision="main", visual_path=None):
         visual.load_state_dict(state, assign=True)
         return visual
 
-    # 按替换后的视觉主干查找权重，跳过语言模型和原有 Merger。
+    # 只读取当前视觉主干需要的权重，跳过同一分片中的其他参数。
     index = cached_file(model_name, SAFE_WEIGHTS_INDEX_NAME, revision=revision)
     weight_map = json.loads(Path(index).read_text(encoding="utf-8"))["weight_map"]
     shards = defaultdict(list)
@@ -78,13 +77,17 @@ def build_model_and_processor(args, num_classes):
 
     if path:
         if args.vision_tuning == "lora":
+            from peft import PeftModel
+
             model.visual = PeftModel.from_pretrained(model.visual, path)
         model.classifier.load_state_dict(torch.load(path / "classifier.pt", map_location="cpu", weights_only=True))
         model.requires_grad_(False).eval()
     elif args.vision_tuning == "frozen":
         model.visual.requires_grad_(False)
     elif args.vision_tuning == "lora":
-        # 只在视觉注意力层加入 LoRA，分类头始终全量训练。
+        from peft import LoraConfig, get_peft_model
+
+        # 只对视觉注意力层的 qkv 和 proj 应用 LoRA。
         config = LoraConfig(
             r=args.lora_rank, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
             target_modules=r"blocks\.\d+\.attn\.(qkv|proj)",

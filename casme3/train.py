@@ -33,7 +33,7 @@ def parse_args():
     add_training_arguments(p)
     a = parse_training_args(p)
     if a.eval_only and a.run_all_loso:
-        p.error("Evaluate a checkpoint on its own --loso subject, not --run-all-loso.")
+        p.error("--eval-only 只评估检查点对应的被试，不能与 --run-all-loso 同时使用。")
     return a
 
 
@@ -65,7 +65,7 @@ CASME3_LOSO = [
 ]
 
 
-# 类别顺序沿用原有的三分类标签编号。
+# 类别名称按分类头的输出顺序排列。
 CLASS_NAMES = ("positive", "surprise", "negative")
 LABELS = {"happy": 0, "surprise": 1, "disgust": 2, "anger": 2, "fear": 2, "sad": 2}
 
@@ -227,7 +227,7 @@ def sample_clip_paths(directory, onset, offset, count):
 
 
 class CASME3Dataset(data.Dataset):
-    def __init__(self, data_root, label_file, phase, num_loso, image_size, num_frames=16):
+    def __init__(self, data_root, label_file, phase, num_loso, image_size, num_frames):
         self.image_size = image_size
         df = pd.read_csv(label_file) if str(label_file).lower().endswith(".csv") else pd.read_excel(label_file)
         if df.shape[1] < 8:
@@ -279,11 +279,14 @@ class CASME3Dataset(data.Dataset):
 
 def run_one_loso(args, loso_name):
     set_seed(args.seed)
-    train_ds = CASME3Dataset(args.data_root, args.label_file, "train", loso_name, args.image_size, args.num_frames)
+    train_ds = None
+    if not args.eval_only:
+        train_ds = CASME3Dataset(args.data_root, args.label_file, "train", loso_name, args.image_size, args.num_frames)
     val_ds = CASME3Dataset(args.data_root, args.label_file, "test", loso_name, args.image_size, args.num_frames)
-    if not len(val_ds) or (not args.eval_only and not len(train_ds)):
-        raise ValueError(f"Empty LOSO split: {loso_name}; train={len(train_ds)} val={len(val_ds)}")
-    print(f"Subject {loso_name}: train={len(train_ds)} val={len(val_ds)}", flush=True)
+    if not val_ds or (train_ds is not None and not train_ds):
+        raise ValueError(f"被试 {loso_name} 的训练集或评估集为空。")
+    train_info = f"train={len(train_ds)} " if train_ds is not None else ""
+    print(f"Subject {loso_name}: {train_info}val={len(val_ds)}", flush=True)
     return run_split(args, loso_name, train_ds, val_ds, CLASS_NAMES)
 
 

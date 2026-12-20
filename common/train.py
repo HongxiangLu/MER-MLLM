@@ -24,12 +24,12 @@ def add_training_arguments(p):
     p.add_argument("--image-size", type=int, default=224)
     p.add_argument("--num-frames", type=int, default=12)
     p.add_argument("--max-train-iters", type=int, default=6000,
-                   help="Number of microbatches, as in the original script; <=0 means one data pass.")
+                   help="最大训练微批次数，非正值时按训练集样本数采样")
     p.add_argument("--batch-size", type=int, default=2)
-    p.add_argument("--eval-batch-size", type=int, default=None)
+    p.add_argument("--eval-batch-size", type=int, default=None, help="评估批量大小，默认与训练批量相同")
     p.add_argument("--grad-accum-steps", type=int, default=8)
     p.add_argument("--num-workers", type=int, default=4)
-    p.add_argument("--lr-vision", type=float, default=1e-5)
+    p.add_argument("--lr-vision", type=float, default=1e-5, help="视觉主干或视觉 LoRA 的学习率")
     p.add_argument("--lr-head", type=float, default=1e-3, help="分类头学习率")
     p.add_argument("--lora-rank", type=int, default=8)
     p.add_argument("--lora-alpha", type=int, default=16)
@@ -40,9 +40,9 @@ def add_training_arguments(p):
     p.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--best-metric", choices=["acc", "uf1", "uar"], default="acc")
-    p.add_argument("--no-balanced-sampling", dest="balanced_sampling", action="store_false")
-    p.set_defaults(balanced_sampling=True)
-    p.add_argument("--class-loss-power", type=float, default=1.0, help="类别权重指数，仅用于均衡采样")
+    p.add_argument("--no-balanced-sampling", dest="balanced_sampling", action="store_false", help="按样本等概率采样")
+    p.add_argument("--class-loss-power", type=float, default=1.0,
+                   help="仅用于均衡采样。设为 1 时各类别等概率，设为 0 时各样本等概率")
     p.add_argument("--adam-eps", type=float, default=1e-6)
     p.add_argument("--max-grad-norm", type=float, default=1.0)
     p.add_argument("--skip-nonfinite-batches", action=argparse.BooleanOptionalAction, default=True)
@@ -63,7 +63,7 @@ def add_training_arguments(p):
 def parse_training_args(p):
     a = p.parse_args()
     if a.num_frames < 2 or a.num_frames % 2 or a.image_size < 28 or a.image_size % 28:
-        p.error("num-frames must be even and >=2; image-size must be a positive multiple of 28.")
+        p.error("--num-frames 必须为正偶数，--image-size 必须为 28 的正整数倍。")
     if min(a.batch_size, a.grad_accum_steps, a.lora_rank) < 1:
         p.error("批量大小、梯度累积步数和 LoRA 秩必须为正数。")
     if a.eval_batch_size is None:
@@ -100,12 +100,12 @@ def prepare_training(args, class_names):
     device = torch.device(args.device)
     if device.type == "cuda":
         if not torch.cuda.is_available():
-            raise RuntimeError("CUDA unavailable. Use --device cpu for a small diagnostic run.")
+            raise RuntimeError("CUDA 不可用，可用 --device cpu 进行小规模验证。")
         torch.cuda.set_device(device)
     if args.precision == "auto":
         args.precision = ("bf16" if torch.cuda.is_bf16_supported() else "fp16") if device.type == "cuda" else "fp32"
     if device.type != "cuda" and args.precision == "fp16":
-        raise ValueError("Use fp32 or bf16 on CPU.")
+        raise ValueError("在 CPU 上运行时请选择 fp32 或 bf16。")
     set_seed(args.seed)
     runtime = {
         "python_executable": sys.executable,
@@ -178,24 +178,19 @@ def save_eval_result(output_dir, run_name, checkpoint_label, result, emotions, *
         json.dump(summary, f, indent=2, ensure_ascii=False)
 
 
-def compute_class_weights(labels, num_classes, power=1.0):
-    counts = np.bincount(labels, minlength=num_classes).astype(np.float64)
-    safe_counts = np.maximum(counts, 1.0)
-    weights = safe_counts.sum() / (num_classes * safe_counts)
-    weights = np.power(weights, power)
-    weights = weights / max(weights.mean(), 1e-8)
-    return counts.astype(np.int64), weights.astype(np.float32)
-
-
-def build_train_sampler(dataset, args, class_weights):
+def build_train_sampler(dataset, args, num_classes):
     labels = dataset.get_labels()
-    if args.max_train_iters > 0:
-        num_samples = args.max_train_iters * args.batch_size
-    else:
-        num_samples = len(dataset)
+    counts = np.bincount(labels, minlength=num_classes)
+    num_samples = args.max_train_iters * args.batch_size if args.max_train_iters > 0 else len(dataset)
+    print("训练样本数", counts.tolist(), "均衡采样", args.balanced_sampling)
 
     if args.balanced_sampling:
-        sample_weights = torch.tensor([class_weights[label] for label in labels], dtype=torch.double)
+        # 类别权重只影响采样概率，分类损失仍按样本等权计算。
+        safe_counts = np.maximum(counts, 1.0)
+        weights = np.power(safe_counts.sum() / (num_classes * safe_counts), args.class_loss_power)
+        weights = (weights / max(weights.mean(), 1e-8)).astype(np.float32)
+        print("采样权重", weights.tolist())
+        sample_weights = torch.tensor(weights[labels], dtype=torch.double)
         return data.WeightedRandomSampler(sample_weights, num_samples=num_samples, replacement=True)
 
     if args.max_train_iters > 0:
@@ -231,14 +226,11 @@ def build_video_inputs(videos, processor, device):
                      return_tensors="pt").to(device)
 
 
-def compute_dtype(args):
-    return {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
-
-
 def amp_context(args):
     if args.precision == "fp32":
         return contextlib.nullcontext()
-    return torch.autocast(device_type=torch.device(args.device).type, dtype=compute_dtype(args))
+    dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
+    return torch.autocast(device_type=torch.device(args.device).type, dtype=dtype)
 
 
 def make_optimizer(model, args):
@@ -298,7 +290,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, eval_callback=Non
                 norm = nn.utils.clip_grad_norm_(params, args.max_grad_norm)
                 if not torch.isfinite(norm):
                     scaler.update()
-                    raise FloatingPointError("Nonfinite gradient norm")
+                    raise FloatingPointError("梯度范数出现非有限值")
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -335,7 +327,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, eval_callback=Non
                 break
     optimizer.zero_grad(set_to_none=True)
     if total_steps == 0:
-        raise RuntimeError("No successful training batches; reduce memory usage or check the data.")
+        raise RuntimeError("没有成功完成的训练批次，请检查显存占用和训练数据。")
     return total_loss / total_steps, reason, last_iter
 
 
@@ -357,7 +349,7 @@ def evaluate(loader, model, processor, args, emotions, split_name="val"):
             if len(samples) <= 3:
                 print(f"[{split_name}] GT={gt} PRED={pred}", flush=True)
     if not targets:
-        raise ValueError("Empty evaluation set.")
+        raise ValueError("评估集为空。")
     # 固定类别顺序，确保单折缺少某个类别时矩阵维度不变。
     size = len(emotions)
     cm = confusion_matrix(targets, preds, labels=range(size))
@@ -377,8 +369,6 @@ def seed_worker(_):
 
 
 def run_split(args, run_name, train_ds, val_ds, emotions):
-    counts, weights = compute_class_weights(train_ds.get_labels(), len(emotions), power=args.class_loss_power)
-    print("训练样本数", counts.tolist(), "采样权重", weights.tolist(), "均衡采样", args.balanced_sampling)
     common = dict(num_workers=args.num_workers, pin_memory=torch.device(args.device).type == "cuda",
                   collate_fn=collate_fn, worker_init_fn=seed_worker)
     val_loader = data.DataLoader(val_ds, batch_size=args.eval_batch_size, shuffle=False, **common)
@@ -389,7 +379,7 @@ def run_split(args, run_name, train_ds, val_ds, emotions):
         del model, processor
         cleanup_cuda()
         return dict(loso=run_name, best_iter="eval_only", **result)
-    sampler = build_train_sampler(train_ds, args, weights)
+    sampler = build_train_sampler(train_ds, args, len(emotions))
     train_loader = data.DataLoader(train_ds, batch_size=args.batch_size, shuffle=sampler is None,
                                    sampler=sampler, **common)
     optimizer = make_optimizer(model, args)
