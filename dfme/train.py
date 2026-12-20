@@ -74,9 +74,7 @@ def train(args):
     return run_split(args, "DFME", train_ds, val_ds, CLASS_NAMES)
 
 
-def evaluate_tests(args, metadata):
-    if metadata.get("class_names") != list(CLASS_NAMES):
-        raise ValueError("测试需要使用 DFME 七分类 checkpoint。")
+def evaluate_tests(args):
     model, processor = build_model_and_processor(args, len(CLASS_NAMES))
     # 验证时可限制批数，正式测试覆盖对应标注表中的全部样本。
     args.max_eval_batches = 0
@@ -93,16 +91,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", required=True, help="帧根目录，官方数据按 划分/片段/帧图像 存放")
     parser.add_argument("--annotation-dir", required=True, help="存放三份 DFME 官方 Excel 标注的目录")
-    parser.add_argument("--output-dir", default="./checkpoints/dfme_qwen25vl_au_sft")
+    parser.add_argument("--output-dir", default="./checkpoints/dfme_qwen25vl_vision")
     parser.add_argument("--test-after-training", action="store_true", help="训练结束后用最佳 checkpoint 评估 Test A 和 Test B")
     add_training_arguments(parser)
     parser.set_defaults(best_metric="uf1")
     args = parse_training_args(parser)
     if args.test_after_training and not args.save_checkpoints:
         parser.error("--test-after-training 需要保存 checkpoint。")
-    metadata = prepare_training(args)
+    prepare_training(args, CLASS_NAMES)
     if args.eval_only:
-        evaluate_tests(args, metadata)
+        evaluate_tests(args)
         return
     result = train(args)
     if args.save_checkpoints:
@@ -111,7 +109,8 @@ def main():
         if args.test_after_training:
             args.checkpoint_dir = str(checkpoint)
             args.eval_only = True
-            evaluate_tests(args, prepare_training(args))
+            prepare_training(args, CLASS_NAMES)
+            evaluate_tests(args)
 
 
 if __name__ == "__main__":

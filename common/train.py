@@ -54,9 +54,8 @@ def add_training_arguments(p):
     p.add_argument("--max-eval-batches", type=int, default=0)
     p.add_argument("--perfect-val-acc-stop", type=float, default=1.0)
     p.add_argument("--save-checkpoints", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--checkpoint-dir", default=None,
-                   help="A NEW native-video checkpoint for --eval-only, not an old LAQ checkpoint.")
-    p.add_argument("--eval-only", action="store_true")
+    p.add_argument("--checkpoint-dir", default=None, help="待评估的视觉分类检查点目录")
+    p.add_argument("--eval-only", action="store_true", help="加载检查点，仅执行评估")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default="cuda:0")
 
@@ -74,7 +73,7 @@ def parse_training_args(p):
     if a.max_grad_norm <= 0:
         p.error("最大梯度范数必须为正数。")
     if bool(a.checkpoint_dir) != bool(a.eval_only):
-        p.error("Use --checkpoint-dir together with --eval-only.")
+        p.error("--checkpoint-dir 和 --eval-only 需要同时使用。")
     return a
 
 
@@ -86,14 +85,18 @@ def set_seed(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-def prepare_training(args):
+def prepare_training(args, class_names):
     metadata = None
     if args.checkpoint_dir:
         metadata = json.loads((Path(args.checkpoint_dir) / "run_config.json").read_text(encoding="utf-8"))
-        # 从检查点恢复模型与输入设置，数据和输出路径取自本次命令。
-        for key in ("model_name", "revision", "num_frames", "image_size", "vision_tuning"):
-            setattr(args, key, metadata["args"][key])
-        args.revision = metadata.get("base_commit") or args.revision
+        if metadata["class_names"] != list(class_names):
+            raise ValueError("检查点的类别或类别顺序与当前数据集不一致。")
+        # 恢复模型及视频输入配置，数据和输出路径沿用本次命令。
+        saved = metadata["args"]
+        for key in ("model_name", "num_frames", "image_size", "vision_tuning",
+                    "lora_rank", "lora_alpha", "lora_dropout"):
+            setattr(args, key, saved[key])
+        args.revision = metadata.get("base_commit") or saved["revision"]
     device = torch.device(args.device)
     if device.type == "cuda":
         if not torch.cuda.is_available():
@@ -249,9 +252,10 @@ def make_optimizer(model, args):
 def save_checkpoint(model, args, run_name, checkpoint_label, emotions):
     path = Path(args.output_dir) / run_name.replace("/", "_") / str(checkpoint_label)
     path.mkdir(parents=True, exist_ok=True)
+    # 分类头包含归一化层和线性层，冻结视觉主干时只需保存分类头权重。
     torch.save(model.classifier.state_dict(), path / "classifier.pt")
     if args.vision_tuning == "full":
-        torch.save({k: v.detach().cpu() for k, v in model.visual.state_dict().items()}, path / "visual.pt")
+        torch.save(model.visual.state_dict(), path / "visual.pt")
     elif args.vision_tuning == "lora":
         model.visual.save_pretrained(path, save_embedding_layers=False)
     metadata = dict(args=vars(args), loso=run_name, checkpoint_label=checkpoint_label,

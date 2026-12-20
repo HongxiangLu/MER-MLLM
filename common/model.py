@@ -25,11 +25,17 @@ class SpatialMeanPool(nn.Module):
         return features.unflatten(0, (-1, self.group_size)).mean(dim=1)
 
 
-def load_vision_encoder(model_name, revision="main"):
+def load_vision_encoder(model_name, revision="main", visual_path=None):
     config = Qwen2_5_VLVisionConfig.from_pretrained(model_name, revision=revision, attn_implementation="sdpa")
     with init_empty_weights(include_buffers=False):
         visual = Qwen2_5_VisionTransformerPretrainedModel(config)
     visual.merger = SpatialMeanPool(visual.spatial_merge_unit)
+
+    if visual_path is not None:
+        # 全量检查点已包含完整的视觉主干，无需再读取预训练权重分片。
+        state = torch.load(visual_path, map_location="cpu", weights_only=True, mmap=True)
+        visual.load_state_dict(state, assign=True)
+        return visual
 
     # 按替换后的视觉主干查找权重，跳过语言模型和原有 Merger。
     index = cached_file(model_name, SAFE_WEIGHTS_INDEX_NAME, revision=revision)
@@ -49,9 +55,9 @@ def load_vision_encoder(model_name, revision="main"):
 
 
 class VisionClassifier(nn.Module):
-    def __init__(self, model_name, num_classes, revision="main"):
+    def __init__(self, model_name, num_classes, revision="main", visual_path=None):
         super().__init__()
-        self.visual = load_vision_encoder(model_name, revision)
+        self.visual = load_vision_encoder(model_name, revision, visual_path)
         hidden_size = self.visual.config.hidden_size
         self.classifier = nn.Sequential(nn.LayerNorm(hidden_size), nn.Linear(hidden_size, num_classes))
 
@@ -66,16 +72,15 @@ class VisionClassifier(nn.Module):
 
 def build_model_and_processor(args, num_classes):
     processor = Qwen2VLImageProcessor.from_pretrained(args.model_name, revision=args.revision)
-    model = VisionClassifier(args.model_name, num_classes, args.revision)
+    path = Path(args.checkpoint_dir) if args.checkpoint_dir else None
+    visual_path = path / "visual.pt" if path and args.vision_tuning == "full" else None
+    model = VisionClassifier(args.model_name, num_classes, args.revision, visual_path)
 
-    if args.checkpoint_dir:
-        path = Path(args.checkpoint_dir)
-        if args.vision_tuning == "full":
-            model.visual.load_state_dict(torch.load(path / "visual.pt", map_location="cpu", weights_only=True))
-        elif args.vision_tuning == "lora":
+    if path:
+        if args.vision_tuning == "lora":
             model.visual = PeftModel.from_pretrained(model.visual, path)
         model.classifier.load_state_dict(torch.load(path / "classifier.pt", map_location="cpu", weights_only=True))
-        model.requires_grad_(False)
+        model.requires_grad_(False).eval()
     elif args.vision_tuning == "frozen":
         model.visual.requires_grad_(False)
     elif args.vision_tuning == "lora":

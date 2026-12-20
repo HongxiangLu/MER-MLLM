@@ -22,7 +22,7 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data-root", default="/home/yicheng/CASME3_ME_all/")
     p.add_argument("--label-file", default="cas(me)3_part_A_ME_label_JpgIndex_v1.xls")
-    p.add_argument("--output-dir", default="./checkpoints/casme3_qwen25vl_au_sft")
+    p.add_argument("--output-dir", default="./checkpoints/casme3_qwen25vl_vision")
     p.add_argument("--loso", default="CASME3/spNO.1")
     p.add_argument("--run-all-loso", action="store_true")
     p.add_argument("--loso-shard-rank", type=int, default=int(os.environ.get("LOSO_SHARD_RANK", 0)))
@@ -299,7 +299,7 @@ def main():
     if len(gpu_ids) == 1 and not args.worker:
         os.environ["CUDA_VISIBLE_DEVICES"] = gpu_ids[0]
         args.device = "cuda:0"
-    metadata = prepare_training(args)
+    metadata = prepare_training(args, CLASS_NAMES)
     if metadata is not None:
         args.loso = metadata["loso"]
     loso_list = CASME3_LOSO if args.run_all_loso else ["CASME3/" + normalize_subject(args.loso)]
