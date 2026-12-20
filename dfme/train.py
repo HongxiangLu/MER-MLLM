@@ -10,8 +10,9 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from .annotations import read_annotations
+from common.model import build_model_and_processor
 from common.train import (
-    add_training_arguments, build_model_and_processor, collate_fn, evaluate, parse_training_args,
+    add_training_arguments, collate_fn, evaluate, parse_training_args,
     prepare_training, read_clip_frames, run_split, save_eval_result,
 )
 
@@ -76,7 +77,7 @@ def train(args):
 def evaluate_tests(args, metadata):
     if metadata.get("class_names") != list(CLASS_NAMES):
         raise ValueError("测试需要使用 DFME 七分类 checkpoint。")
-    model, processor = build_model_and_processor(args)
+    model, processor = build_model_and_processor(args, len(CLASS_NAMES))
     # 验证时可限制批数，正式测试覆盖对应标注表中的全部样本。
     args.max_eval_batches = 0
     for split in ("testA", "testB"):

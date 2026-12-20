@@ -5,8 +5,10 @@ from pathlib import Path
 
 import torch
 from accelerate import init_empty_weights
+from peft import LoraConfig, PeftModel, get_peft_model
 from safetensors import safe_open
 from torch import nn
+from transformers import Qwen2VLImageProcessor
 from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLVisionConfig
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VisionTransformerPretrainedModel
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, cached_file
@@ -60,3 +62,34 @@ class VisionClassifier(nn.Module):
         clips = features.split(lengths.tolist())
         pooled = torch.stack([clip.mean(dim=0) for clip in clips])
         return self.classifier(pooled)
+
+
+def build_model_and_processor(args, num_classes):
+    processor = Qwen2VLImageProcessor.from_pretrained(args.model_name, revision=args.revision)
+    model = VisionClassifier(args.model_name, num_classes, args.revision)
+
+    if args.checkpoint_dir:
+        path = Path(args.checkpoint_dir)
+        if args.vision_tuning == "full":
+            model.visual.load_state_dict(torch.load(path / "visual.pt", map_location="cpu", weights_only=True))
+        elif args.vision_tuning == "lora":
+            model.visual = PeftModel.from_pretrained(model.visual, path)
+        model.classifier.load_state_dict(torch.load(path / "classifier.pt", map_location="cpu", weights_only=True))
+        model.requires_grad_(False)
+    elif args.vision_tuning == "frozen":
+        model.visual.requires_grad_(False)
+    elif args.vision_tuning == "lora":
+        # 只在视觉注意力层加入 LoRA，分类头始终全量训练。
+        config = LoraConfig(
+            r=args.lora_rank, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
+            target_modules=r"blocks\.\d+\.attn\.(qkv|proj)",
+        )
+        model.visual = get_peft_model(model.visual, config)
+
+    if args.gradient_checkpointing and not args.eval_only and args.vision_tuning != "frozen":
+        model.visual.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in model.parameters())
+    print(f"可训练参数 {trainable:,} / {total:,}（{trainable / total:.4%}）", flush=True)
+    return model.to(args.device), processor
