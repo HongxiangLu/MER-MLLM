@@ -21,34 +21,6 @@ from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditi
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 
-# 可通过 --au-description-json 替换内置的动作单元描述。
-action_units_nouns = {
-    1: "raised inner eyebrows",
-    2: "raised outer eyebrows",
-    4: "lowered eyebrows",
-    5: "raised upper eyelids",
-    6: "raised cheeks",
-    7: "tightened eyelids",
-    9: "wrinkled nose",
-    10: "raised upper lip",
-    12: "a smile",
-    14: "tightened lip corners",
-    15: "lowered lip corners",
-    16: "lowered lower lip",
-    17: "raised chin",
-    18: "contracted lips",
-    20: "stretched lips",
-    23: "tightened lips",
-    24: "pressed lips",
-    25: "slightly opened mouth",
-    26: "dropped jaw",
-    28: "sucked-in lips",
-    100: "raised eyebrows",
-    43: "closed eyes",
-    38: "dilated nostrils",
-}
-
-
 def add_training_arguments(p):
     p.add_argument("--model-name", default="Qwen/Qwen2.5-VL-7B-Instruct")
     p.add_argument("--revision", default="main")
@@ -56,7 +28,6 @@ def add_training_arguments(p):
     p.add_argument("--num-frames", type=int, default=12)
     p.add_argument("--sampled-fps", type=float, default=2.0,
                    help="Virtual time scale of sampled frames, not the original camera FPS.")
-    p.add_argument("--au-description-json", default=None)
     p.add_argument("--max-train-iters", type=int, default=6000,
                    help="Number of microbatches, as in the original script; <=0 means one data pass.")
     p.add_argument("--batch-size", type=int, default=2)
@@ -135,12 +106,6 @@ def prepare_training(args):
         for key in ("model_name", "revision", "num_frames", "image_size", "sampled_fps", "vision_tuning"):
             setattr(args, key, metadata["args"][key])
         args.revision = metadata.get("base_commit") or args.revision
-        action_units_nouns.clear()
-        action_units_nouns.update({int(k): v for k, v in metadata["au_descriptions"].items()})
-    elif args.au_description_json:
-        mapping = json.loads(Path(args.au_description_json).read_text(encoding="utf-8"))
-        action_units_nouns.clear()
-        action_units_nouns.update({int(k): str(v) for k, v in mapping.items()})
     device = torch.device(args.device)
     if device.type == "cuda":
         if not torch.cuda.is_available():
@@ -166,38 +131,12 @@ def prepare_training(args):
     return metadata
 
 
-def au_to_description(label_au):
-    numbers = []
-    for part in str(label_au).split("+"):
-        match = re.search(r"\d+", part)
-        if match:
-            num = int(match.group())
-            if num in action_units_nouns:
-                numbers.append(num)
-
-    numbers = sorted(set(numbers))
-    descriptions = []
-    if 1 in numbers and 2 in numbers:
-        descriptions.append("brow raising")
-        numbers = [n for n in numbers if n not in [1, 2]]
-    if 25 in numbers and 26 in numbers:
-        descriptions.append("mouth opening")
-        numbers = [n for n in numbers if n not in [25, 26]]
-    for num in numbers:
-        descriptions.append(action_units_nouns[num])
-    if not descriptions:
-        descriptions.append("subtle facial muscle movements")
-    return " and ".join(descriptions)
-
-
 def parse_emotion_prediction(text, emotions):
     """优先解析明确结论，类别缺失或互相矛盾时返回 -1。"""
     text = text.lower().replace("’", "'")
     text = re.sub(r"[*_`]+", "", text)  # 兼容生成答案中的 Markdown 强调。
-    categories = {word: index for name, (index, aliases) in emotions.items()
-                  for word in (name, *aliases)}
+    categories = {name: index for index, name in enumerate(emotions)}
     emotion_pattern = r"\b(?:" + "|".join(map(re.escape, categories)) + r")\b"
-    # 同时覆盖三种训练模板及 category/label 等常见结论写法。
     conclusion_pattern = (
         r"\b(?:final\s+(?:answer|category|label|classification)|category|label|classification)\s*(?:is\b|:|=)"
         r"|\b(?:micro[- ]expression|emotion)\s+is\b"
@@ -242,17 +181,6 @@ def parse_emotion_prediction(text, emotions):
     if len(affirmed) == 1 and not affirmed.intersection(negated):
         return affirmed.pop()
     return -1
-
-
-def build_answer_from_template(au_text, emotion, randomize=True):
-    templates = [
-        f"The facial actions include {au_text}. Therefore, the micro-expression category is {emotion}.",
-        f"Observed facial actions include {au_text}. This pattern corresponds to a {emotion} micro-expression.",
-        f"The face shows {au_text}. These facial movements indicate a {emotion} micro-expression.",
-    ]
-    if randomize:
-        return random.choice(templates)
-    return templates[0]
 
 
 def compute_metrics_from_confusion(cm):
@@ -307,7 +235,7 @@ def save_eval_result(output_dir, run_name, checkpoint_label, result, emotions, *
         "metrics": result["metrics"],
         "unknown": result["unknown"],
         "num_samples": len(result["targets"]),
-        "confusion_matrix_labels": [*class_names_by_id(emotions), "unknown_pred"],
+        "confusion_matrix_labels": [*emotions, "unknown_pred"],
     }
     with open(os.path.join(result_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, ensure_ascii=False)
@@ -375,24 +303,12 @@ def read_clip_frames(paths, image_size):
 def collate_fn(batch):
     return dict(videos=[item["video"] for item in batch],
                 labels=torch.tensor([item["label"] for item in batch], dtype=torch.long),
-                emotions=[item["emotion"] for item in batch],
-                answers=[item["answer"] for item in batch],
                 sample_ids=[item["sample_id"] for item in batch])
 
 
-def class_names_by_id(emotions):
-    return sorted(emotions, key=lambda name: emotions[name][0])
-
-
 def build_instruction(emotions):
-    names = list(emotions)
-    choices = ", ".join([*names[:-1], "or " + names[-1]])
-    return (
-        "A complete facial micro-expression clip is provided as sampled video frames. "
-        "Describe the facial action. These facial actions correspond to which micro-expression? "
-        f"Choose one category: {choices}. "
-        "First describe the observed facial movements, then state the final category."
-    )
+    choices = ", ".join([*emotions[:-1], "or " + emotions[-1]])
+    return f"Which micro-expression does this video show? Choose one category: {choices}."
 
 
 def make_messages(instruction, answer=None):
@@ -424,8 +340,9 @@ def build_sft_batch(batch, processor, model, args, emotions, include_answers=Tru
     device = get_embedding_device(model)
     if not include_answers:
         return move_to_device(prompt_inputs, device), None, None
-    texts = [processor.apply_chat_template(make_messages(instruction, answer), tokenize=False,
-                                          add_generation_prompt=False) for answer in batch["answers"]]
+    targets = [emotions[label] for label in batch["labels"].tolist()]
+    texts = [processor.apply_chat_template(make_messages(instruction, target), tokenize=False,
+                                          add_generation_prompt=False) for target in targets]
     inputs = processor(text=texts, **common)
     ids, mask = inputs["input_ids"], inputs["attention_mask"]
     labels = torch.full_like(ids, -100)
@@ -444,7 +361,7 @@ def build_sft_batch(batch, processor, model, args, emotions, include_answers=Tru
         # 类别词带前导空格时分词可能不同，两种形式都需匹配。
         answer_ids = sequence[length:].tolist()
         class_positions = set()
-        for word in (batch["emotions"][b], " " + batch["emotions"][b]):
+        for word in (targets[b], " " + targets[b]):
             pattern = processor.tokenizer.encode(word, add_special_tokens=False)
             class_positions.update(find_subsequence_positions(answer_ids, pattern))
         if not class_positions:
@@ -560,7 +477,7 @@ def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions
     module = visual if args.vision_tuning == "full" else visual.merger
     torch.save({k: v.detach().cpu() for k, v in module.state_dict().items()}, path / "visual.pt")
     metadata = dict(args=vars(args), loso=run_name, checkpoint_label=checkpoint_label,
-                    class_names=class_names_by_id(emotions), instruction=build_instruction(emotions), au_descriptions=action_units_nouns,
+                    class_names=emotions, instruction=build_instruction(emotions),
                     base_commit=getattr(get_qwenvl_model(model).config, "_commit_hash", None))
     (path / "run_config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
@@ -661,10 +578,10 @@ def evaluate(loader, model, processor, args, emotions, split_name="val"):
         batch_targets = batch["labels"].tolist()
         preds.extend(batch_preds)
         targets.extend(batch_targets)
-        for sample_id, gt, pred, answer, text in zip(batch["sample_ids"], batch_targets, batch_preds, batch["answers"], texts):
-            samples.append(dict(sample_id=sample_id, target=int(gt), prediction=int(pred), answer=answer, generated=text))
+        for sample_id, gt, pred, text in zip(batch["sample_ids"], batch_targets, batch_preds, texts):
+            samples.append(dict(sample_id=sample_id, target=int(gt), prediction=int(pred), generated=text))
             if len(samples) <= 3:
-                print(f"[{split_name}] GT={gt} PRED={pred}\nGT  : {answer}\nPRED: {text}\n", flush=True)
+                print(f"[{split_name}] GT={gt} PRED={pred}\nPRED: {text}\n", flush=True)
     if not targets:
         raise ValueError("Empty evaluation set.")
     size = len(emotions) + 1
@@ -676,7 +593,7 @@ def evaluate(loader, model, processor, args, emotions, split_name="val"):
     unknown = sum(p < 0 for p in preds)
     print(f"{split_name}: acc={metrics['acc']*100:.3f}% known_acc={known_acc*100:.3f}% "
           f"UF1={metrics['uf1']*100:.3f}% UAR={metrics['uar']*100:.3f}% unknown={unknown}/{len(preds)}")
-    display_labels = ",".join([*class_names_by_id(emotions), "unknown"])
+    display_labels = ",".join([*emotions, "unknown"])
     print(f"confusion_matrix_{size}x{size} [{display_labels}]:\n", cm)
     return dict(metrics=metrics, confusion_matrix=cm.astype(np.int64), preds=preds,
                 targets=targets, samples=samples, unknown=int(unknown))

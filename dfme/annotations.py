@@ -25,5 +25,4 @@ def read_annotations(directory, split):
             row = Annotation(*values)
             if Path(row.Filename).name != row.Filename or row.Filename in (".", ".."):
                 raise ValueError(f"标注中的 Filename 应为片段目录名：{row.Filename}")
-            # 单个 AU 可能存为数字，组合 AU 存为文本。
-            yield f"{frame_dir}/{row.Filename}", row._replace(AU=str(row.AU))
+            yield f"{frame_dir}/{row.Filename}", row
