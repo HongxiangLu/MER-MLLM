@@ -50,12 +50,14 @@ def read_split(args, split):
             for clip, row in read_annotations(args.annotation_dir, split)]
 
 
-def split_train_subjects(rows):
-    # 固定划分独立于训练随机种子，便于跨实验沿用同一组验证被试。
-    subjects = sorted({subject for _, subject, _, _ in rows})
-    if len(subjects) < 2:
-        raise ValueError("按被试划分训练集与验证集至少需要两名被试。")
-    held_out = set(random.Random(42).sample(subjects, max(1, round(len(subjects) * 0.1))))
+def split_train_subjects(rows, val_subjects=None):
+    # 训练时用固定种子划分，独立评估时沿用检查点中的验证被试名单。
+    if val_subjects is None:
+        subjects = sorted({subject for _, subject, _, _ in rows})
+        if len(subjects) < 2:
+            raise ValueError("按被试划分训练集与验证集至少需要两名被试。")
+        val_subjects = random.Random(42).sample(subjects, max(1, round(len(subjects) * 0.1)))
+    held_out = set(val_subjects)
     train = [row for row in rows if row[1] not in held_out]
     val = [row for row in rows if row[1] in held_out]
     return train, val, sorted(held_out)
@@ -106,14 +108,22 @@ def train(args):
     return run_split(args, "DFME", train_ds, val_ds, EMOTIONS)
 
 
-def evaluate_tests(args, metadata):
+def evaluate_splits(args, metadata, eval_split="test"):
     if metadata.get("class_names") != list(CLASS_NAMES):
         raise ValueError("测试需要使用 DFME 七分类 checkpoint。")
     model, processor = build_model_and_processor(args)
-    # 验证时可限制批数，正式测试覆盖对应标注表中的全部样本。
+    # 独立评估覆盖整个划分，不受训练期间验证批次上限的影响。
     args.max_eval_batches = 0
-    for split in ("testA", "testB"):
-        dataset = DFMEDataset(args, read_split(args, split))
+    splits = ("testA", "testB") if eval_split == "test" else (eval_split,)
+    for split in splits:
+        if split in ("train", "val"):
+            train_rows, val_rows, _ = split_train_subjects(
+                read_split(args, "train"), metadata["args"]["val_subjects"]
+            )
+            rows = train_rows if split == "train" else val_rows
+        else:
+            rows = read_split(args, split)
+        dataset = DFMEDataset(args, rows)
         loader = DataLoader(dataset, batch_size=args.eval_batch_size, num_workers=args.num_workers,
                             pin_memory=torch.device(args.device).type == "cuda", collate_fn=collate_fn)
         result = evaluate(loader, model, processor, args, EMOTIONS, split_name=split)
@@ -127,6 +137,8 @@ def main():
     parser.add_argument("--annotation-dir", required=True, help="存放三份 DFME 官方 Excel 标注的目录")
     parser.add_argument("--output-dir", default="./checkpoints/dfme_qwen25vl_au_sft")
     parser.add_argument("--test-after-training", action="store_true", help="训练结束后用最佳 checkpoint 评估 Test A 和 Test B")
+    parser.add_argument("--eval-split", choices=("train", "val", "testA", "testB", "test"), default="test",
+                        help="仅用于 --eval-only，默认 test 同时评估 Test A 和 Test B")
     add_training_arguments(parser)
     parser.set_defaults(best_metric="uf1")
     args = parse_training_args(parser)
@@ -134,7 +146,7 @@ def main():
         parser.error("--test-after-training 需要保存 checkpoint。")
     metadata = prepare_training(args)
     if args.eval_only:
-        evaluate_tests(args, metadata)
+        evaluate_splits(args, metadata, args.eval_split)
         return
     result = train(args)
     if args.save_checkpoints:
@@ -143,7 +155,7 @@ def main():
         if args.test_after_training:
             args.checkpoint_dir = str(checkpoint)
             args.eval_only = True
-            evaluate_tests(args, prepare_training(args))
+            evaluate_splits(args, prepare_training(args))
 
 
 if __name__ == "__main__":
