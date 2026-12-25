@@ -1,6 +1,8 @@
 """基于 Qwen2.5-VL 的多模态微表情分类模型。"""
+from pathlib import Path
+
 import torch
-from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
+from peft import LoraConfig, PeftModel, TaskType, get_peft_model, prepare_model_for_kbit_training
 from torch import nn
 from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
 
@@ -19,7 +21,8 @@ def compute_dtype(args):
 
 
 def build_model_and_processor(args, num_classes):
-    processor = AutoProcessor.from_pretrained(args.model_name, revision=args.revision)
+    path = Path(args.checkpoint_dir) if args.checkpoint_dir else None
+    processor = AutoProcessor.from_pretrained(path or args.model_name, revision=args.revision)
     processor.tokenizer.padding_side = "left"
     if processor.tokenizer.pad_token_id is None:
         processor.tokenizer.pad_token = processor.tokenizer.eos_token
@@ -40,22 +43,29 @@ def build_model_and_processor(args, num_classes):
             raise RuntimeError("视觉编码器不能参与 4-bit 量化。")
         base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=False)
 
-    targets = r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)"
-    if args.vision_tuning == "lora":
-        targets += r"|visual\.blocks\.\d+\.attn\.(qkv|proj)"
-    model = get_peft_model(base, LoraConfig(
-        task_type=TaskType.CAUSAL_LM, r=args.lora_rank, lora_alpha=args.lora_alpha,
-        lora_dropout=args.lora_dropout, bias="none", target_modules=targets))
-    # PEFT 冻结了原始权重，三种模式均需训练 merger 和分类头。
     visual = base.visual if args.vision_tuning == "full" else base.visual.merger
-    visual.requires_grad_(True)
-    base.get_output_embeddings().requires_grad_(True)
-    for p in model.parameters():
-        if p.requires_grad:
-            p.data = p.data.float()
+    classifier = base.get_output_embeddings()
+    if path:
+        model = PeftModel.from_pretrained(base, path, is_trainable=False)
+        visual.float().load_state_dict(torch.load(path / "visual.pt", map_location="cpu", weights_only=True))
+        classifier.load_state_dict(torch.load(path / "classifier.pt", map_location="cpu", weights_only=True))
+        model.requires_grad_(False).eval()
+    else:
+        targets = r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)"
+        if args.vision_tuning == "lora":
+            targets += r"|visual\.blocks\.\d+\.attn\.(qkv|proj)"
+        model = get_peft_model(base, LoraConfig(
+            task_type=TaskType.CAUSAL_LM, r=args.lora_rank, lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout, bias="none", target_modules=targets))
+        # PEFT 冻结了原始权重，三种模式均需训练 merger 和分类头。
+        visual.requires_grad_(True)
+        classifier.requires_grad_(True)
+        for p in model.parameters():
+            if p.requires_grad:
+                p.data = p.data.float()
     if not args.load_in_4bit:
         model.to(args.device)
-    if args.gradient_checkpointing:
+    if args.gradient_checkpointing and not args.eval_only:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.print_trainable_parameters()
     return model, processor

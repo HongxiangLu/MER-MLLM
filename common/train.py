@@ -127,6 +127,22 @@ def set_seed(seed):
         torch.cuda.manual_seed_all(seed)
 
 
+def load_checkpoint_config(args, emotions):
+    metadata = json.loads((Path(args.checkpoint_dir) / "run_config.json").read_text(encoding="utf-8"))
+    if metadata.get("model_type") != "MLLM-CLS":
+        raise ValueError("请使用 MLLM-CLS 分支保存的多模态分类检查点。")
+    if metadata["class_names"] != class_names_by_id(emotions):
+        raise ValueError("检查点的类别或类别顺序与当前数据集不一致。")
+    # 复评沿用模型和输入配置，数据与输出路径由本次命令指定。
+    saved = metadata["args"]
+    for key in ("model_name", "num_frames", "image_size", "sampled_fps", "vision_tuning", "load_in_4bit"):
+        setattr(args, key, saved[key])
+    args.revision = metadata.get("base_commit") or saved["revision"]
+    if args.precision == "auto":
+        args.precision = saved["precision"]
+    return metadata
+
+
 def prepare_training(args):
     metadata = None
     if args.checkpoint_dir:
@@ -557,6 +573,22 @@ def make_optimizer(model, args):
     if vision:
         groups.append({"params": vision, "lr": args.lr_vision})
     return torch.optim.AdamW(groups, weight_decay=args.weight_decay, eps=args.adam_eps)
+
+
+def save_classification_checkpoint(model, processor, args, run_name, checkpoint_label, emotions):
+    path = Path(args.output_dir) / run_name.replace("/", "_") / str(checkpoint_label)
+    path.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(path, save_embedding_layers=False)
+    processor.save_pretrained(path)
+    base = model.get_base_model()
+    # 视觉 LoRA 随 adapter 保存，非全量模式的 visual.pt 只需保存 merger。
+    visual = base.visual if args.vision_tuning == "full" else base.visual.merger
+    torch.save({k: v.detach().cpu() for k, v in visual.state_dict().items()}, path / "visual.pt")
+    torch.save(base.get_output_embeddings().state_dict(), path / "classifier.pt")
+    metadata = dict(model_type="MLLM-CLS", args=vars(args), loso=run_name, checkpoint_label=checkpoint_label,
+                    class_names=class_names_by_id(emotions), instruction=build_instruction(emotions),
+                    base_commit=getattr(base.config, "_commit_hash", None))
+    (path / "run_config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
 
 def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions):
