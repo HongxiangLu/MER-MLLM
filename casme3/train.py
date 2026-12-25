@@ -1,8 +1,4 @@
-"""用 Qwen2.5-VL 对 CAS(ME)³ 微表情片段进行监督微调。
-
-训练答案由面部动作描述和情绪类别组成。推理提示仅包含视频与任务指令。
-适用环境为 Python 3.10 及以上，原脚本使用 transformers 4.51.3 和 peft 0.15.2。
-"""
+"""用 Qwen2.5-VL 按留一被试法对 CAS(ME)³ 微表情片段进行三分类。"""
 import argparse
 import json
 import os
@@ -17,9 +13,8 @@ import pandas as pd
 import torch.utils.data as data
 
 from common.train import (
-    action_units_nouns, add_training_arguments, au_to_description, build_answer_from_template,
-    build_instruction, class_names_by_id, compute_metrics_from_confusion, parse_training_args, prepare_training,
-    read_clip_frames, run_split, set_seed,
+    add_training_arguments, build_instruction, class_names_by_id, compute_metrics_from_confusion,
+    parse_training_args, prepare_training, read_clip_frames, run_split, set_seed,
 )
 
 
@@ -70,22 +65,9 @@ CASME3_LOSO = [
 ]
 
 
-# 按提示词中的展示顺序排列，每项包含原标签编号和预测文本中接受的别名。
-EMOTIONS = {
-    "positive": (0, ("happy", "happiness")),
-    "negative": (2, ("disgust", "anger", "angry", "fear", "sad", "sadness")),
-    "surprise": (1, ("surprised",)),
-}
-
-
-def label_to_emotion(label_all):
-    if label_all == "happy":
-        return EMOTIONS["positive"][0], "positive"
-    if label_all == "surprise":
-        return EMOTIONS["surprise"][0], "surprise"
-    if label_all in ["disgust", "anger", "fear", "sad"]:
-        return EMOTIONS["negative"][0], "negative"
-    return None, None
+# 按提示词展示顺序排列，数值沿用原始类别编号。
+EMOTIONS = {"positive": 0, "negative": 2, "surprise": 1}
+LABELS = {"happy": 0, "surprise": 1, "disgust": 2, "anger": 2, "fear": 2, "sad": 2}
 
 
 def aggregate_saved_results(output_dir):
@@ -246,7 +228,7 @@ def sample_clip_paths(directory, onset, offset, count):
 
 class CASME3Dataset(data.Dataset):
     def __init__(self, data_root, label_file, phase, num_loso, image_size, num_frames=16):
-        self.phase, self.image_size, self.num_frames = phase, image_size, num_frames
+        self.image_size = image_size
         df = pd.read_csv(label_file) if str(label_file).lower().endswith(".csv") else pd.read_excel(label_file)
         if df.shape[1] < 8:
             raise ValueError("Expected at least 8 annotation columns and a header row.")
@@ -267,7 +249,7 @@ class CASME3Dataset(data.Dataset):
                     continue
                 if onset < 0 or offset < onset:
                     raise ValueError("Invalid onset/offset")
-                label_id, emotion = label_to_emotion(str(row.iloc[7]).strip().lower())
+                label_id = LABELS.get(str(row.iloc[7]).strip().lower())
                 if label_id is None:
                     continue
                 value = row.iloc[1]
@@ -279,8 +261,7 @@ class CASME3Dataset(data.Dataset):
                 if directory is None:
                     raise FileNotFoundError(f"Clip directory not found: {candidates}")
                 paths = sample_clip_paths(str(directory.resolve()), onset, offset, num_frames)
-                self.samples.append(dict(paths=paths, label=label_id, emotion=emotion,
-                    au_text=au_to_description(row.iloc[5]), sample_id=f"{subject}/{clip}"))
+                self.samples.append((f"{subject}/{clip}", label_id, paths))
             except Exception as exc:
                 raise ValueError(f"Annotation row {index + 2}: {exc}") from exc
 
@@ -288,22 +269,23 @@ class CASME3Dataset(data.Dataset):
         return len(self.samples)
 
     def get_labels(self):
-        return [int(sample["label"]) for sample in self.samples]
+        return [label for _, label, _ in self.samples]
 
-    def __getitem__(self, idx):
-        sample = self.samples[idx]
-        return dict(video=read_clip_frames(sample["paths"], self.image_size), label=sample["label"], emotion=sample["emotion"],
-                    sample_id=sample["sample_id"], answer=build_answer_from_template(
-                        sample["au_text"], sample["emotion"], randomize=self.phase == "train"))
+    def __getitem__(self, index):
+        sample_id, label, paths = self.samples[index]
+        return dict(video=read_clip_frames(paths, self.image_size), label=label, sample_id=sample_id)
 
 
 def run_one_loso(args, loso_name):
     set_seed(args.seed)
-    train_ds = CASME3Dataset(args.data_root, args.label_file, "train", loso_name, args.image_size, args.num_frames)
+    train_ds = None
+    if not args.eval_only:
+        train_ds = CASME3Dataset(args.data_root, args.label_file, "train", loso_name, args.image_size, args.num_frames)
     val_ds = CASME3Dataset(args.data_root, args.label_file, "test", loso_name, args.image_size, args.num_frames)
-    if not len(val_ds) or (not args.eval_only and not len(train_ds)):
-        raise ValueError(f"Empty LOSO split: {loso_name}; train={len(train_ds)} val={len(val_ds)}")
-    print(f"Subject {loso_name}: train={len(train_ds)} val={len(val_ds)}", flush=True)
+    if not val_ds or (train_ds is not None and not train_ds):
+        raise ValueError(f"被试 {loso_name} 的训练集或评估集为空。")
+    train_info = f"train={len(train_ds)} " if train_ds is not None else ""
+    print(f"Subject {loso_name}: {train_info}val={len(val_ds)}", flush=True)
     return run_split(args, loso_name, train_ds, val_ds, EMOTIONS)
 
 
@@ -327,7 +309,7 @@ def main():
         raise ValueError("Invalid LOSO shard configuration.")
     loso_list = loso_list[args.loso_shard_rank::args.loso_shard_world_size]
     config = dict(arguments=vars(args), loso_subjects=loso_list,
-                  instruction=build_instruction(EMOTIONS), au_descriptions=action_units_nouns)
+                  instruction=build_instruction(EMOTIONS))
     print("本次训练或评估配置\n" + json.dumps(config, ensure_ascii=False, indent=2), flush=True)
     all_results = [run_one_loso(args, name) for name in loso_list]
     if not args.worker:

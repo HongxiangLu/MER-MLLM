@@ -5,7 +5,6 @@ import gc
 import json
 import os
 import random
-import re
 import sys
 from pathlib import Path
 
@@ -14,40 +13,11 @@ import torch
 import torch.nn as nn
 import torch.utils.data as data
 from PIL import Image
-from peft import PeftModel
 from sklearn.metrics import confusion_matrix
 
 from .model import build_model_and_processor, compute_dtype
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-
-
-# 可通过 --au-description-json 替换内置的动作单元描述。
-action_units_nouns = {
-    1: "raised inner eyebrows",
-    2: "raised outer eyebrows",
-    4: "lowered eyebrows",
-    5: "raised upper eyelids",
-    6: "raised cheeks",
-    7: "tightened eyelids",
-    9: "wrinkled nose",
-    10: "raised upper lip",
-    12: "a smile",
-    14: "tightened lip corners",
-    15: "lowered lip corners",
-    16: "lowered lower lip",
-    17: "raised chin",
-    18: "contracted lips",
-    20: "stretched lips",
-    23: "tightened lips",
-    24: "pressed lips",
-    25: "slightly opened mouth",
-    26: "dropped jaw",
-    28: "sucked-in lips",
-    100: "raised eyebrows",
-    43: "closed eyes",
-    38: "dilated nostrils",
-}
 
 
 def add_training_arguments(p):
@@ -56,12 +26,11 @@ def add_training_arguments(p):
     p.add_argument("--image-size", type=int, default=224)
     p.add_argument("--num-frames", type=int, default=12)
     p.add_argument("--sampled-fps", type=float, default=2.0,
-                   help="Virtual time scale of sampled frames, not the original camera FPS.")
-    p.add_argument("--au-description-json", default=None)
+                   help="采样帧在模型中的虚拟帧率，与原始视频帧率无关")
     p.add_argument("--max-train-iters", type=int, default=6000,
-                   help="Number of microbatches, as in the original script; <=0 means one data pass.")
+                   help="最大训练微批次数，非正值时按训练集样本数采样")
     p.add_argument("--batch-size", type=int, default=2)
-    p.add_argument("--eval-batch-size", type=int, default=None)
+    p.add_argument("--eval-batch-size", type=int, default=None, help="评估批量大小，默认与训练批量相同")
     p.add_argument("--grad-accum-steps", type=int, default=8)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--lr-lora", type=float, default=2e-5)
@@ -72,9 +41,9 @@ def add_training_arguments(p):
     p.add_argument("--lora-alpha", type=int, default=16)
     p.add_argument("--lora-dropout", type=float, default=0.05)
     p.add_argument("--vision-tuning", choices=("full", "frozen", "lora"), default="full",
-                   help="视觉主干微调方式：全量、冻结或注意力 LoRA。三种模式均训练 merger。")
+                   help="视觉主干微调方式：全量、冻结或注意力 LoRA。三种模式均训练 merger 和分类头。")
     p.add_argument("--load-in-4bit", action="store_true",
-                   help="Quantize language layers only; requires CUDA and bitsandbytes.")
+                   help="仅量化语言模型，需要 CUDA 和 bitsandbytes。")
     p.add_argument("--precision", choices=["auto", "fp32", "bf16", "fp16"], default="auto")
     p.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--weight-decay", type=float, default=0.01)
@@ -83,7 +52,6 @@ def add_training_arguments(p):
     p.set_defaults(balanced_sampling=True)
     p.add_argument("--class-loss-power", type=float, default=1.0,
                    help="仅用于均衡采样。设为 1 时各类别等概率，设为 0 时各样本等概率")
-    p.add_argument("--class-token-loss-weight", type=float, default=2.0)
     p.add_argument("--adam-eps", type=float, default=1e-6)
     p.add_argument("--max-grad-norm", type=float, default=1.0)
     p.add_argument("--skip-nonfinite-batches", action=argparse.BooleanOptionalAction, default=True)
@@ -93,14 +61,10 @@ def add_training_arguments(p):
     p.add_argument("--eval-every-iters", type=int, default=200)
     p.add_argument("--early-stop-patience", type=int, default=0)
     p.add_argument("--max-eval-batches", type=int, default=0)
-    p.add_argument("--max-new-tokens", type=int, default=96)
-    p.add_argument("--repetition-penalty", type=float, default=1.08)
-    p.add_argument("--no-repeat-ngram-size", type=int, default=4)
     p.add_argument("--perfect-val-acc-stop", type=float, default=1.0)
     p.add_argument("--save-checkpoints", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--checkpoint-dir", default=None,
-                   help="A NEW native-video checkpoint for --eval-only, not an old LAQ checkpoint.")
-    p.add_argument("--eval-only", action="store_true")
+    p.add_argument("--checkpoint-dir", default=None, help="待评估的 MLLM-CLS 检查点目录")
+    p.add_argument("--eval-only", action="store_true", help="加载检查点，仅执行评估")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default="cuda:0")
 
@@ -108,17 +72,19 @@ def add_training_arguments(p):
 def parse_training_args(p):
     a = p.parse_args()
     if a.num_frames < 2 or a.num_frames % 2 or a.image_size < 28 or a.image_size % 28:
-        p.error("num-frames must be even and >=2; image-size must be a positive multiple of 28.")
-    if min(a.batch_size, a.grad_accum_steps, a.lora_rank, a.max_new_tokens) < 1:
-        p.error("Batch size, accumulation steps, rank and max-new-tokens must be positive.")
+        p.error("--num-frames 必须为正偶数，--image-size 必须为 28 的正整数倍。")
+    if min(a.batch_size, a.grad_accum_steps, a.lora_rank) < 1:
+        p.error("批量大小、梯度累积步数和 LoRA 秩必须为正数。")
     if a.eval_batch_size is None:
         a.eval_batch_size = a.batch_size
-    if a.eval_batch_size < 1 or a.num_workers < 0 or a.sampled_fps <= 0:
-        p.error("Invalid evaluation batch size, workers or FPS.")
-    if a.class_token_loss_weight <= 0 or a.max_grad_norm <= 0:
-        p.error("class-token-loss-weight and max-grad-norm must be positive.")
+    if a.eval_batch_size < 1 or a.num_workers < 0:
+        p.error("评估批量大小必须为正数，数据加载进程数不能为负数。")
+    if a.sampled_fps <= 0:
+        p.error("--sampled-fps 必须为正数。")
+    if a.max_grad_norm <= 0:
+        p.error("最大梯度范数必须为正数。")
     if bool(a.checkpoint_dir) != bool(a.eval_only):
-        p.error("Use --checkpoint-dir together with --eval-only.")
+        p.error("--checkpoint-dir 和 --eval-only 需要同时使用。")
     return a
 
 
@@ -147,13 +113,7 @@ def load_checkpoint_config(args, emotions):
 
 
 def prepare_training(args, emotions):
-    metadata = None
-    if args.checkpoint_dir:
-        metadata = load_checkpoint_config(args, emotions)
-    elif args.au_description_json:
-        mapping = json.loads(Path(args.au_description_json).read_text(encoding="utf-8"))
-        action_units_nouns.clear()
-        action_units_nouns.update({int(k): str(v) for k, v in mapping.items()})
+    metadata = load_checkpoint_config(args, emotions) if args.checkpoint_dir else None
     device = torch.device(args.device)
     if device.type == "cuda":
         if not torch.cuda.is_available():
@@ -177,95 +137,6 @@ def prepare_training(args, emotions):
     }
     print("运行信息\n" + json.dumps(runtime, ensure_ascii=False, indent=2), flush=True)
     return metadata
-
-
-def au_to_description(label_au):
-    numbers = []
-    for part in str(label_au).split("+"):
-        match = re.search(r"\d+", part)
-        if match:
-            num = int(match.group())
-            if num in action_units_nouns:
-                numbers.append(num)
-
-    numbers = sorted(set(numbers))
-    descriptions = []
-    if 1 in numbers and 2 in numbers:
-        descriptions.append("brow raising")
-        numbers = [n for n in numbers if n not in [1, 2]]
-    if 25 in numbers and 26 in numbers:
-        descriptions.append("mouth opening")
-        numbers = [n for n in numbers if n not in [25, 26]]
-    for num in numbers:
-        descriptions.append(action_units_nouns[num])
-    if not descriptions:
-        descriptions.append("subtle facial muscle movements")
-    return " and ".join(descriptions)
-
-
-def parse_emotion_prediction(text, emotions):
-    """优先解析明确结论，类别缺失或互相矛盾时返回 -1。"""
-    text = text.lower().replace("’", "'")
-    text = re.sub(r"[*_`]+", "", text)  # 兼容生成答案中的 Markdown 强调。
-    categories = {word: index for name, (index, aliases) in emotions.items()
-                  for word in (name, *aliases)}
-    emotion_pattern = r"\b(?:" + "|".join(map(re.escape, categories)) + r")\b"
-    # 同时覆盖三种训练模板及 category/label 等常见结论写法。
-    conclusion_pattern = (
-        r"\b(?:final\s+(?:answer|category|label|classification)|category|label|classification)\s*(?:is\b|:|=)"
-        r"|\b(?:micro[- ]expression|emotion)\s+is\b"
-        r"|\b(?:this\s+)?pattern\s+corresponds\s+to\b"
-        r"|\b(?:these\s+)?facial\s+movements\s+indicate\b"
-        r"|\bclassified\s+as\b"
-    )
-    # 合并结论标记后的换行，例如 “Final category:\nnegative”，保留其他行的边界。
-    text = re.sub(rf"({conclusion_pattern})[^\S\n]*\n\s*", r"\1 ", text)
-    sentences = re.split(r"[.!?\n]+", text)
-    final_conclusions = []
-    conclusions = []
-    for sentence in sentences:
-        for match in re.finditer(conclusion_pattern, sentence):
-            # 保留紧邻结论动词前的否定，如 “not classified as negative”。
-            negation = re.search(r"\b(?:not|never|\w+n't)\s*$", sentence[:match.start()])
-            fragment = ("not " if negation else "") + sentence[match.end():]
-            if match.group().startswith("final"):
-                final_conclusions.append(fragment)
-            else:
-                conclusions.append(fragment)
-
-    # 有明确结论时只分析结论；否则用全文的唯一类别兜底，兼容简短回答。
-    affirmed, negated = set(), set()
-    for fragment in final_conclusions or conclusions or sentences:
-        # “not only”不表示排除某类，保守记为 unknown。
-        if re.search(r"\bnot\s+only\b", fragment):
-            return -1
-        # 转折会结束前面的否定范围；逗号和 or 不结束否定范围。
-        for clause in re.split(r"\b(?:but|however|yet)\b|;", fragment):
-            for match in re.finditer(emotion_pattern, clause):
-                prefix = clause[:match.start()]
-                is_negated = re.search(
-                    r"\b(?:not|no|never|neither|nor|without|unlikely)\b"
-                    r"|\b(?:\w+)?n't\b|\brather\s+than\b|\binstead\s+of\b",
-                    prefix,
-                )
-                target = negated if is_negated else affirmed
-                target.add(categories[match.group()])
-
-    # 多个候选类别或同类的肯定/否定冲突均不猜测，交由 unknown 计分。
-    if len(affirmed) == 1 and not affirmed.intersection(negated):
-        return affirmed.pop()
-    return -1
-
-
-def build_answer_from_template(au_text, emotion, randomize=True):
-    templates = [
-        f"The facial actions include {au_text}. Therefore, the micro-expression category is {emotion}.",
-        f"Observed facial actions include {au_text}. This pattern corresponds to a {emotion} micro-expression.",
-        f"The face shows {au_text}. These facial movements indicate a {emotion} micro-expression.",
-    ]
-    if randomize:
-        return random.choice(templates)
-    return templates[0]
 
 
 def compute_metrics_from_confusion(cm):
@@ -352,17 +223,6 @@ def move_to_device(inputs, device):
     return moved
 
 
-def find_subsequence_positions(sequence, pattern):
-    if not pattern or len(pattern) > len(sequence):
-        return []
-    matches = []
-    width = len(pattern)
-    for start in range(0, len(sequence) - width + 1):
-        if sequence[start:start + width] == pattern:
-            matches.extend(range(start, start + width))
-    return matches
-
-
 def cleanup_cuda():
     gc.collect()
     if torch.cuda.is_available():
@@ -381,13 +241,11 @@ def read_clip_frames(paths, image_size):
 def collate_fn(batch):
     return dict(videos=[item["video"] for item in batch],
                 labels=torch.tensor([item["label"] for item in batch], dtype=torch.long),
-                emotions=[item["emotion"] for item in batch],
-                answers=[item["answer"] for item in batch],
                 sample_ids=[item["sample_id"] for item in batch])
 
 
 def class_names_by_id(emotions):
-    return sorted(emotions, key=lambda name: emotions[name][0])
+    return sorted(emotions, key=emotions.get)
 
 
 def build_instruction(emotions):
@@ -401,14 +259,11 @@ def build_instruction(emotions):
     )
 
 
-def make_messages(instruction, answer=None):
-    messages = [{"role": "user", "content": [
+def make_messages(instruction):
+    return [{"role": "user", "content": [
         {"type": "video", "video": "already_sampled_clip"},
         {"type": "text", "text": instruction},
     ]}]
-    if answer is not None:
-        messages.append({"role": "assistant", "content": answer})
-    return messages
 
 
 def build_classification_inputs(videos, processor, args, emotions):
@@ -418,81 +273,6 @@ def build_classification_inputs(videos, processor, args, emotions):
     inputs = processor(text=[prompt] * len(videos), videos=videos, fps=args.sampled_fps, padding=True,
                        return_tensors="pt", do_resize=False, input_data_format="channels_last")
     return move_to_device(inputs, args.device)
-
-
-def get_qwenvl_model(model):
-    return model.get_base_model() if isinstance(model, PeftModel) else model
-
-
-def get_embedding_device(model):
-    return get_qwenvl_model(model).get_input_embeddings().weight.device
-
-
-def build_sft_batch(batch, processor, model, args, emotions, include_answers=True):
-    instruction = build_instruction(emotions)
-    prompt = processor.apply_chat_template(make_messages(instruction), tokenize=False, add_generation_prompt=True)
-    prompts = [prompt] * len(batch["videos"])
-    common = dict(videos=batch["videos"], fps=args.sampled_fps, padding=True,
-                  return_tensors="pt", do_resize=False, input_data_format="channels_last")
-    # 先展开视频占位符，再计算提示词长度。
-    prompt_inputs = processor(text=prompts, **common)
-    device = get_embedding_device(model)
-    if not include_answers:
-        return move_to_device(prompt_inputs, device), None, None
-    texts = [processor.apply_chat_template(make_messages(instruction, answer), tokenize=False,
-                                          add_generation_prompt=False) for answer in batch["answers"]]
-    inputs = processor(text=texts, **common)
-    ids, mask = inputs["input_ids"], inputs["attention_mask"]
-    labels = torch.full_like(ids, -100)
-    weights = torch.ones_like(ids, dtype=torch.float32)
-    for b in range(len(texts)):
-        prompt_ids = prompt_inputs["input_ids"][b][prompt_inputs["attention_mask"][b].bool()]
-        positions = mask[b].nonzero(as_tuple=True)[0]
-        sequence = ids[b, positions]
-        length = len(prompt_ids)
-        if length >= len(sequence) or not torch.equal(sequence[:length], prompt_ids):
-            raise ValueError("Assistant boundary mismatch; check tokenizer/chat template versions.")
-        answer_positions = positions[length:]
-        labels[b, answer_positions] = ids[b, answer_positions]
-        weight = float(args.runtime_class_loss_weights[int(batch["labels"][b])])
-        weights[b, answer_positions] = weight
-        # 类别词带前导空格时分词可能不同，两种形式都需匹配。
-        answer_ids = sequence[length:].tolist()
-        class_positions = set()
-        for word in (batch["emotions"][b], " " + batch["emotions"][b]):
-            pattern = processor.tokenizer.encode(word, add_special_tokens=False)
-            class_positions.update(find_subsequence_positions(answer_ids, pattern))
-        if not class_positions:
-            raise ValueError("Emotion token not found in the target answer.")
-        for relative in class_positions:
-            weights[b, answer_positions[relative]] *= args.class_token_loss_weight
-    return move_to_device(inputs, device), labels.to(device), weights.to(device)
-
-
-def weighted_lm_loss(logits, labels, loss_weights):
-    valid = labels[:, 1:].ne(-100)
-    if not valid.any():
-        raise ValueError("No supervised answer tokens.")
-    # 兼容仅包含答案位置的 logits 和完整序列的 logits。
-    selected = logits if logits.ndim == 2 else logits[:, :-1, :][valid]
-    targets = labels[:, 1:][valid]
-    weights = loss_weights[:, 1:][valid].float()
-    losses = nn.functional.cross_entropy(selected.float(), targets, reduction="none")
-    return (losses * weights).sum() / weights.sum().clamp_min(1e-6)
-
-
-def forward_sft_loss(model, inputs, labels, weights):
-    valid = labels[:, 1:].ne(-100)
-    # 仅对预测答案的隐藏状态计算词表投影，节省显存。
-    def select_answer_states(_module, values):
-        return (values[0][:, :-1, :][valid],) + values[1:]
-    handle = get_qwenvl_model(model).get_output_embeddings().register_forward_pre_hook(select_answer_states)
-    try:
-        output = model(**inputs, use_cache=False, return_dict=True)
-        return weighted_lm_loss(output.logits, labels, weights)
-    finally:
-        # 生成前恢复原有语言模型输出层。
-        handle.remove()
 
 
 def amp_context(args):
