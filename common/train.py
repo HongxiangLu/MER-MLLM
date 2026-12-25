@@ -389,9 +389,9 @@ def build_instruction(emotions):
     choices = ", ".join([*names[:-1], "or " + names[-1]])
     return (
         "A complete facial micro-expression clip is provided as sampled video frames. "
-        "Describe the facial action. These facial actions correspond to which micro-expression? "
+        "Which micro-expression is shown in this clip? "
         f"Choose one category: {choices}. "
-        "First describe the observed facial movements, then state the final category."
+        "State only the final category."
     )
 
 
@@ -403,6 +403,15 @@ def make_messages(instruction, answer=None):
     if answer is not None:
         messages.append({"role": "assistant", "content": answer})
     return messages
+
+
+def build_classification_inputs(videos, processor, args, emotions):
+    # 训练与推理共享同一段提示，序列在 assistant 的回答起点结束。
+    messages = make_messages(build_instruction(emotions))
+    prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = processor(text=[prompt] * len(videos), videos=videos, fps=args.sampled_fps, padding=True,
+                       return_tensors="pt", do_resize=False, input_data_format="channels_last")
+    return move_to_device(inputs, args.device)
 
 
 def get_qwenvl_model(model):
