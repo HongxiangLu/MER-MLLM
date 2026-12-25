@@ -10,9 +10,10 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from .annotations import read_annotations
+from common.model import build_model_and_processor
 from common.train import (
     action_units_nouns, add_training_arguments, build_answer_from_template,
-    build_instruction, build_model_and_processor, collate_fn, evaluate, parse_training_args,
+    build_instruction, collate_fn, evaluate, parse_training_args,
     prepare_training, read_clip_frames, run_split, save_eval_result,
 )
 
@@ -109,9 +110,7 @@ def train(args):
 
 
 def evaluate_splits(args, metadata, eval_split="test"):
-    if metadata.get("class_names") != list(CLASS_NAMES):
-        raise ValueError("测试需要使用 DFME 七分类 checkpoint。")
-    model, processor = build_model_and_processor(args)
+    model, processor = build_model_and_processor(args, len(EMOTIONS))
     # 独立评估覆盖整个划分，不受训练期间验证批次上限的影响。
     args.max_eval_batches = 0
     splits = ("testA", "testB") if eval_split == "test" else (eval_split,)
@@ -135,7 +134,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", required=True, help="帧根目录，官方数据按 划分/片段/帧图像 存放")
     parser.add_argument("--annotation-dir", required=True, help="存放三份 DFME 官方 Excel 标注的目录")
-    parser.add_argument("--output-dir", default="./checkpoints/dfme_qwen25vl_au_sft")
+    parser.add_argument("--output-dir", default="./checkpoints/dfme_qwen25vl_cls")
     parser.add_argument("--test-after-training", action="store_true", help="训练结束后用最佳 checkpoint 评估 Test A 和 Test B")
     parser.add_argument("--eval-split", choices=("train", "val", "testA", "testB", "test"), default="test",
                         help="仅用于 --eval-only，默认 test 同时评估 Test A 和 Test B")
@@ -144,7 +143,7 @@ def main():
     args = parse_training_args(parser)
     if args.test_after_training and not args.save_checkpoints:
         parser.error("--test-after-training 需要保存 checkpoint。")
-    metadata = prepare_training(args)
+    metadata = prepare_training(args, EMOTIONS)
     if args.eval_only:
         evaluate_splits(args, metadata, args.eval_split)
         return
@@ -155,7 +154,7 @@ def main():
         if args.test_after_training:
             args.checkpoint_dir = str(checkpoint)
             args.eval_only = True
-            evaluate_splits(args, prepare_training(args))
+            evaluate_splits(args, prepare_training(args, EMOTIONS))
 
 
 if __name__ == "__main__":

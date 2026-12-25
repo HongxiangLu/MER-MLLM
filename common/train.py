@@ -1,4 +1,4 @@
-"""微表情视频监督微调共用的模型、训练和评估函数。"""
+"""多模态微表情分类共用的训练和评估函数。"""
 import argparse
 import contextlib
 import gc
@@ -14,9 +14,10 @@ import torch
 import torch.nn as nn
 import torch.utils.data as data
 from PIL import Image
-from peft import LoraConfig, PeftModel, TaskType, get_peft_model, prepare_model_for_kbit_training
+from peft import PeftModel
 from sklearn.metrics import accuracy_score, confusion_matrix
-from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
+
+from .model import build_model_and_processor, compute_dtype
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -66,6 +67,7 @@ def add_training_arguments(p):
     p.add_argument("--lr-lora", type=float, default=2e-5)
     p.add_argument("--lr-vision", type=float, default=1e-5)
     p.add_argument("--lr-merger", type=float, default=5e-5)
+    p.add_argument("--lr-head", type=float, default=1e-3, help="分类头学习率")
     p.add_argument("--lora-rank", type=int, default=8)
     p.add_argument("--lora-alpha", type=int, default=16)
     p.add_argument("--lora-dropout", type=float, default=0.05)
@@ -79,7 +81,8 @@ def add_training_arguments(p):
     p.add_argument("--best-metric", choices=["acc", "uf1", "uar"], default="acc")
     p.add_argument("--no-balanced-sampling", dest="balanced_sampling", action="store_false")
     p.set_defaults(balanced_sampling=True)
-    p.add_argument("--class-loss-power", type=float, default=1.0)
+    p.add_argument("--class-loss-power", type=float, default=1.0,
+                   help="仅用于均衡采样。设为 1 时各类别等概率，设为 0 时各样本等概率")
     p.add_argument("--class-token-loss-weight", type=float, default=2.0)
     p.add_argument("--adam-eps", type=float, default=1e-6)
     p.add_argument("--max-grad-norm", type=float, default=1.0)
@@ -143,16 +146,10 @@ def load_checkpoint_config(args, emotions):
     return metadata
 
 
-def prepare_training(args):
+def prepare_training(args, emotions):
     metadata = None
     if args.checkpoint_dir:
-        metadata = json.loads((Path(args.checkpoint_dir) / "run_config.json").read_text(encoding="utf-8"))
-        # 从检查点恢复模型与输入设置，数据和输出路径取自本次命令。
-        for key in ("model_name", "revision", "num_frames", "image_size", "sampled_fps", "vision_tuning"):
-            setattr(args, key, metadata["args"][key])
-        args.revision = metadata.get("base_commit") or args.revision
-        action_units_nouns.clear()
-        action_units_nouns.update({int(k): v for k, v in metadata["au_descriptions"].items()})
+        metadata = load_checkpoint_config(args, emotions)
     elif args.au_description_json:
         mapping = json.loads(Path(args.au_description_json).read_text(encoding="utf-8"))
         action_units_nouns.clear()
@@ -329,24 +326,19 @@ def save_eval_result(output_dir, run_name, checkpoint_label, result, emotions, *
         json.dump(summary, f, indent=2, ensure_ascii=False)
 
 
-def compute_class_weights(labels, num_classes, power=1.0):
-    counts = np.bincount(labels, minlength=num_classes).astype(np.float64)
-    safe_counts = np.maximum(counts, 1.0)
-    weights = safe_counts.sum() / (num_classes * safe_counts)
-    weights = np.power(weights, power)
-    weights = weights / max(weights.mean(), 1e-8)
-    return counts.astype(np.int64), weights.astype(np.float32)
-
-
-def build_train_sampler(dataset, args, class_weights):
+def build_train_sampler(dataset, args, num_classes):
     labels = dataset.get_labels()
-    if args.max_train_iters > 0:
-        num_samples = args.max_train_iters * args.batch_size
-    else:
-        num_samples = len(dataset)
+    counts = np.bincount(labels, minlength=num_classes)
+    num_samples = args.max_train_iters * args.batch_size if args.max_train_iters > 0 else len(dataset)
+    print("训练样本数", counts.tolist(), "均衡采样", args.balanced_sampling)
 
     if args.balanced_sampling:
-        sample_weights = torch.tensor([class_weights[label] for label in labels], dtype=torch.double)
+        # 类别权重只影响采样概率，分类损失仍按样本等权计算。
+        safe_counts = np.maximum(counts, 1.0)
+        weights = np.power(safe_counts.sum() / (num_classes * safe_counts), args.class_loss_power)
+        weights = (weights / max(weights.mean(), 1e-8)).astype(np.float32)
+        print("采样权重", weights.tolist())
+        sample_weights = torch.tensor(weights[labels], dtype=torch.double)
         return data.WeightedRandomSampler(sample_weights, num_samples=num_samples, replacement=True)
 
     if args.max_train_iters > 0:
@@ -505,77 +497,28 @@ def forward_sft_loss(model, inputs, labels, weights):
         handle.remove()
 
 
-def compute_dtype(args):
-    return {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
-
-
 def amp_context(args):
     if args.precision == "fp32":
         return contextlib.nullcontext()
     return torch.autocast(device_type=torch.device(args.device).type, dtype=compute_dtype(args))
 
 
-def build_model_and_processor(args):
-    source = args.checkpoint_dir or args.model_name
-    processor = AutoProcessor.from_pretrained(source, revision=args.revision)
-    processor.tokenizer.padding_side = "left"
-    if processor.tokenizer.pad_token_id is None:
-        processor.tokenizer.pad_token = processor.tokenizer.eos_token
-    kwargs = dict(revision=args.revision, torch_dtype=compute_dtype(args),
-                  attn_implementation="sdpa", low_cpu_mem_usage=True)
-    if args.load_in_4bit:
-        if torch.device(args.device).type != "cuda":
-            raise ValueError("4-bit loading requires CUDA in this script.")
-        kwargs.update(device_map={"": args.device}, quantization_config=BitsAndBytesConfig(
-            load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=compute_dtype(args), llm_int8_skip_modules=["visual", "lm_head"]))
-    base = Qwen2_5_VLForConditionalGeneration.from_pretrained(args.model_name, **kwargs)
-    base.config.use_cache = False
-    if args.load_in_4bit:
-        if any("4bit" in type(m).__name__.lower() for m in base.visual.modules()):
-            raise RuntimeError("The native visual encoder must not be quantized for full fine-tuning.")
-        base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=False)
-    if args.checkpoint_dir:
-        model = PeftModel.from_pretrained(base, args.checkpoint_dir, is_trainable=False)
-    else:
-        targets = r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)"
-        if args.vision_tuning == "lora":
-            targets += r"|visual\.blocks\.\d+\.attn\.(qkv|proj)"
-        model = get_peft_model(base, LoraConfig(task_type=TaskType.CAUSAL_LM,
-            r=args.lora_rank, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
-            bias="none", target_modules=targets))
-    visual = get_qwenvl_model(model).visual
-    # PEFT 已冻结原始权重，只需额外启用需要全量训练的部分。
-    module = visual if args.vision_tuning == "full" else visual.merger
-    module.requires_grad_(not args.eval_only)
-    if args.checkpoint_dir:
-        state = torch.load(Path(args.checkpoint_dir) / "visual.pt", map_location="cpu", weights_only=True)
-        module.float().load_state_dict(state)
-    for p in model.parameters():
-        if p.requires_grad:
-            p.data = p.data.float()
-    if not args.load_in_4bit:
-        model.to(args.device)
-    if args.gradient_checkpointing and not args.eval_only:
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    model.print_trainable_parameters()
-    return model, processor
-
-
 def make_optimizer(model, args):
-    visual = get_qwenvl_model(model).visual
-    merger = [p for p in visual.merger.parameters() if p.requires_grad]
+    base = model.get_base_model()
+    merger = list(base.visual.merger.parameters())
     merger_ids = {id(p) for p in merger}
-    vision = [p for p in visual.parameters() if p.requires_grad and id(p) not in merger_ids]
-    visual_ids = {id(p) for p in visual.parameters()}
-    lora = [p for p in model.parameters() if p.requires_grad and id(p) not in visual_ids]
-    groups = [{"params": lora, "lr": args.lr_lora}, {"params": merger, "lr": args.lr_merger}]
+    vision = [p for p in base.visual.parameters() if p.requires_grad and id(p) not in merger_ids]
+    groups = [
+        {"params": [p for p in base.model.parameters() if p.requires_grad], "lr": args.lr_lora},
+        {"params": merger, "lr": args.lr_merger},
+        {"params": base.get_output_embeddings().parameters(), "lr": args.lr_head},
+    ]
     if vision:
         groups.append({"params": vision, "lr": args.lr_vision})
     return torch.optim.AdamW(groups, weight_decay=args.weight_decay, eps=args.adam_eps)
 
 
-def save_classification_checkpoint(model, processor, args, run_name, checkpoint_label, emotions):
+def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions):
     path = Path(args.output_dir) / run_name.replace("/", "_") / str(checkpoint_label)
     path.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(path, save_embedding_layers=False)
@@ -591,25 +534,10 @@ def save_classification_checkpoint(model, processor, args, run_name, checkpoint_
     (path / "run_config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
 
-def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions):
-    path = Path(args.output_dir) / run_name.replace("/", "_") / str(checkpoint_label)
-    path.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(path)
-    processor.save_pretrained(path)
-    visual = get_qwenvl_model(model).visual
-    # 视觉 LoRA 随 PEFT adapter 保存，visual.pt 仅保存全量训练的权重。
-    module = visual if args.vision_tuning == "full" else visual.merger
-    torch.save({k: v.detach().cpu() for k, v in module.state_dict().items()}, path / "visual.pt")
-    metadata = dict(args=vars(args), loso=run_name, checkpoint_label=checkpoint_label,
-                    class_names=class_names_by_id(emotions), instruction=build_instruction(emotions), au_descriptions=action_units_nouns,
-                    base_commit=getattr(get_qwenvl_model(model).config, "_commit_hash", None))
-    (path / "run_config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-
-
 def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_callback=None):
     model.train()
     optimizer.zero_grad(set_to_none=True)
-    scaler = torch.cuda.amp.GradScaler(enabled=torch.device(args.device).type == "cuda" and args.precision == "fp16")
+    scaler = torch.amp.GradScaler("cuda", enabled=args.precision == "fp16" and torch.device(args.device).type == "cuda")
     params = [p for group in optimizer.param_groups for p in group["params"] if p.requires_grad]
     total_iters = min(len(loader), args.max_train_iters) if args.max_train_iters > 0 else len(loader)
     total_loss, total_steps, skipped, failures, pending = 0.0, 0, 0, 0, 0
@@ -619,18 +547,17 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
         if step > total_iters:
             break
         last_iter = step
-        loss = inputs = labels = weights = None
         try:
-            inputs, labels, weights = build_sft_batch(batch, processor, model, args, emotions)
+            inputs = build_classification_inputs(batch["videos"], processor, args, emotions)
+            labels = batch["labels"].to(args.device)
             with amp_context(args):
-                loss = forward_sft_loss(model, inputs, labels, weights)
+                loss = nn.functional.cross_entropy(model(**inputs).logits, labels)
             if not torch.isfinite(loss.detach()):
-                raise FloatingPointError("Nonfinite SFT loss")
+                raise FloatingPointError("分类损失出现非有限值")
             scaler.scale(loss / args.grad_accum_steps).backward()
             pending += 1
             value = loss.item()
-            del loss, inputs, labels, weights
-            loss = inputs = labels = weights = None
+            del loss, inputs, labels
             did_step = pending == args.grad_accum_steps or step == total_iters
             if did_step:
                 scaler.unscale_(optimizer)
@@ -642,7 +569,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
                 norm = nn.utils.clip_grad_norm_(params, args.max_grad_norm)
                 if not torch.isfinite(norm):
                     scaler.update()
-                    raise FloatingPointError("Nonfinite gradient norm")
+                    raise FloatingPointError("梯度范数出现非有限值")
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
@@ -651,7 +578,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
             total_loss += value
             total_steps += 1
             if args.log_every > 0 and (step == 1 or step % args.log_every == 0):
-                print(f"iter={step}/{total_iters} loss={total_loss/total_steps:.4f} sft={value:.4f} skipped={skipped}", flush=True)
+                print(f"iter={step}/{total_iters} loss={total_loss/total_steps:.4f} ce={value:.4f} skipped={skipped}", flush=True)
             if args.empty_cache_every > 0 and step % args.empty_cache_every == 0:
                 cleanup_cuda()
             if eval_callback and next_eval is not None and did_step and step >= next_eval:
@@ -671,7 +598,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
             pending = 0
             skipped += 1
             failures += 1
-            loss = inputs = labels = weights = None
+            loss = inputs = labels = None
             print(f"iter={step} skipped: {type(exc).__name__}: {exc}", flush=True)
             cleanup_cuda()
             if args.nan_stop_patience > 0 and failures >= args.nan_stop_patience:
@@ -679,7 +606,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
                 break
     optimizer.zero_grad(set_to_none=True)
     if total_steps == 0:
-        raise RuntimeError("No successful training batches; reduce memory usage or check the data.")
+        raise RuntimeError("没有成功完成的训练批次，请检查显存占用和训练数据。")
     return total_loss / total_steps, reason, last_iter
 
 
@@ -690,22 +617,16 @@ def evaluate(loader, model, processor, args, emotions, split_name="val"):
     for step, batch in enumerate(loader):
         if args.max_eval_batches > 0 and step >= args.max_eval_batches:
             break
-        inputs, _, _ = build_sft_batch(batch, processor, model, args, emotions, include_answers=False)
+        inputs = build_classification_inputs(batch["videos"], processor, args, emotions)
         with amp_context(args):
-            generated_ids = model.generate(**inputs, max_new_tokens=args.max_new_tokens,
-                do_sample=False, use_cache=True, repetition_penalty=args.repetition_penalty,
-                no_repeat_ngram_size=args.no_repeat_ngram_size,
-                pad_token_id=processor.tokenizer.pad_token_id)
-        input_len = inputs["input_ids"].shape[1]
-        texts = processor.tokenizer.batch_decode(generated_ids[:, input_len:], skip_special_tokens=True)
-        batch_preds = [parse_emotion_prediction(text, emotions) for text in texts]
+            batch_preds = model(**inputs).logits.argmax(dim=-1).tolist()
         batch_targets = batch["labels"].tolist()
         preds.extend(batch_preds)
         targets.extend(batch_targets)
-        for sample_id, gt, pred, answer, text in zip(batch["sample_ids"], batch_targets, batch_preds, batch["answers"], texts):
-            samples.append(dict(sample_id=sample_id, target=int(gt), prediction=int(pred), answer=answer, generated=text))
+        for sample_id, gt, pred in zip(batch["sample_ids"], batch_targets, batch_preds):
+            samples.append(dict(sample_id=sample_id, target=int(gt), prediction=int(pred)))
             if len(samples) <= 3:
-                print(f"[{split_name}] GT={gt} PRED={pred}\nGT  : {answer}\nPRED: {text}\n", flush=True)
+                print(f"[{split_name}] GT={gt} PRED={pred}", flush=True)
     if not targets:
         raise ValueError("Empty evaluation set.")
     size = len(emotions) + 1
@@ -730,20 +651,17 @@ def seed_worker(_):
 
 
 def run_split(args, run_name, train_ds, val_ds, emotions):
-    counts, weights = compute_class_weights(train_ds.get_labels(), len(emotions), power=args.class_loss_power)
-    args.runtime_class_loss_weights = weights.tolist()
-    print("Train counts:", counts.tolist(), "class weights:", weights.tolist(), "balanced sampling:", args.balanced_sampling)
     common = dict(num_workers=args.num_workers, pin_memory=torch.device(args.device).type == "cuda",
                   collate_fn=collate_fn, worker_init_fn=seed_worker)
     val_loader = data.DataLoader(val_ds, batch_size=args.eval_batch_size, shuffle=False, **common)
-    model, processor = build_model_and_processor(args)
+    model, processor = build_model_and_processor(args, len(emotions))
     if args.eval_only:
         result = evaluate(val_loader, model, processor, args, emotions)
         save_eval_result(args.output_dir, run_name, "eval_only", result, emotions)
         del model, processor
         cleanup_cuda()
         return dict(loso=run_name, best_iter="eval_only", **result)
-    sampler = build_train_sampler(train_ds, args, weights)
+    sampler = build_train_sampler(train_ds, args, len(emotions))
     train_loader = data.DataLoader(train_ds, batch_size=args.batch_size, shuffle=sampler is None,
                                    sampler=sampler, **common)
     optimizer = make_optimizer(model, args)
