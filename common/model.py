@@ -1,0 +1,61 @@
+"""基于 Qwen2.5-VL 的多模态微表情分类模型。"""
+import torch
+from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
+from torch import nn
+from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
+
+
+class EmotionHead(nn.Sequential):
+    def __init__(self, hidden_size, num_classes):
+        super().__init__(nn.LayerNorm(hidden_size), nn.Linear(hidden_size, num_classes))
+
+    def forward(self, hidden_states):
+        # 输入采用左填充，最后一个提示 token 已能关注完整视频和分类指令。
+        return super().forward(hidden_states[:, -1, :])
+
+
+def compute_dtype(args):
+    return {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
+
+
+def build_model_and_processor(args, num_classes):
+    processor = AutoProcessor.from_pretrained(args.model_name, revision=args.revision)
+    processor.tokenizer.padding_side = "left"
+    if processor.tokenizer.pad_token_id is None:
+        processor.tokenizer.pad_token = processor.tokenizer.eos_token
+    kwargs = dict(revision=args.revision, torch_dtype=compute_dtype(args),
+                  attn_implementation="sdpa", low_cpu_mem_usage=True)
+    if args.load_in_4bit:
+        if torch.device(args.device).type != "cuda":
+            raise ValueError("4-bit 量化需要 CUDA。")
+        kwargs.update(device_map={"": args.device}, quantization_config=BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=compute_dtype(args), llm_int8_skip_modules=["visual", "lm_head"]))
+    base = Qwen2_5_VLForConditionalGeneration.from_pretrained(args.model_name, **kwargs)
+    base.config.use_cache = False
+    # 保留 Qwen 的视频嵌入和多模态位置编码，仅替换末端的词表投影。
+    base.set_output_embeddings(EmotionHead(base.config.hidden_size, num_classes).to(args.device))
+    if args.load_in_4bit:
+        if any("4bit" in type(m).__name__.lower() for m in base.visual.modules()):
+            raise RuntimeError("视觉编码器不能参与 4-bit 量化。")
+        base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=False)
+
+    targets = r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)"
+    if args.vision_tuning == "lora":
+        targets += r"|visual\.blocks\.\d+\.attn\.(qkv|proj)"
+    model = get_peft_model(base, LoraConfig(
+        task_type=TaskType.CAUSAL_LM, r=args.lora_rank, lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout, bias="none", target_modules=targets))
+    # PEFT 冻结了原始权重，三种模式均需训练 merger 和分类头。
+    visual = base.visual if args.vision_tuning == "full" else base.visual.merger
+    visual.requires_grad_(True)
+    base.get_output_embeddings().requires_grad_(True)
+    for p in model.parameters():
+        if p.requires_grad:
+            p.data = p.data.float()
+    if not args.load_in_4bit:
+        model.to(args.device)
+    if args.gradient_checkpointing:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.print_trainable_parameters()
+    return model, processor
