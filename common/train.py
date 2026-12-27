@@ -69,6 +69,8 @@ def add_training_arguments(p):
     p.add_argument("--lora-rank", type=int, default=8)
     p.add_argument("--lora-alpha", type=int, default=16)
     p.add_argument("--lora-dropout", type=float, default=0.05)
+    p.add_argument("--language-tuning", choices=("lora", "frozen"), default="lora",
+                   help="语言模型微调方式：注意力 LoRA 或完全冻结。")
     p.add_argument("--vision-tuning", choices=("full", "frozen", "lora"), default="full",
                    help="视觉主干微调方式：全量、冻结或注意力 LoRA。三种模式均训练 merger。")
     p.add_argument("--load-in-4bit", action="store_true",
@@ -134,6 +136,7 @@ def prepare_training(args):
         # 从检查点恢复模型与输入设置，数据和输出路径取自本次命令。
         for key in ("model_name", "revision", "num_frames", "image_size", "sampled_fps", "vision_tuning"):
             setattr(args, key, metadata["args"][key])
+        args.language_tuning = metadata["args"].get("language_tuning", "lora")
         args.revision = metadata.get("base_commit") or args.revision
         action_units_nouns.clear()
         action_units_nouns.update({int(k): v for k, v in metadata["au_descriptions"].items()})
@@ -510,17 +513,24 @@ def build_model_and_processor(args):
         if any("4bit" in type(m).__name__.lower() for m in base.visual.modules()):
             raise RuntimeError("The native visual encoder must not be quantized for full fine-tuning.")
         base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=False)
-    if args.checkpoint_dir:
+
+    targets = []
+    if args.language_tuning == "lora":
+        targets.append(r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)")
+    if args.vision_tuning == "lora":
+        targets.append(r"visual\.blocks\.\d+\.attn\.(qkv|proj)")
+    if not targets:
+        # 不使用 PEFT 时手动冻结基座，保留损失到视觉侧的梯度路径。
+        model = base.requires_grad_(False)
+    elif args.checkpoint_dir:
         model = PeftModel.from_pretrained(base, args.checkpoint_dir, is_trainable=False)
     else:
-        targets = r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)"
-        if args.vision_tuning == "lora":
-            targets += r"|visual\.blocks\.\d+\.attn\.(qkv|proj)"
         model = get_peft_model(base, LoraConfig(task_type=TaskType.CAUSAL_LM,
             r=args.lora_rank, lora_alpha=args.lora_alpha, lora_dropout=args.lora_dropout,
-            bias="none", target_modules=targets))
+            bias="none", target_modules="|".join(targets)))
+
     visual = get_qwenvl_model(model).visual
-    # PEFT 已冻结原始权重，只需额外启用需要全量训练的部分。
+    # 所有微调组合均训练 merger。
     module = visual if args.vision_tuning == "full" else visual.merger
     module.requires_grad_(not args.eval_only)
     if args.checkpoint_dir:
@@ -533,7 +543,10 @@ def build_model_and_processor(args):
         model.to(args.device)
     if args.gradient_checkpointing and not args.eval_only:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    model.print_trainable_parameters()
+    if isinstance(model, PeftModel):
+        model.print_trainable_parameters()
+    else:
+        print(f"trainable params: {model.num_parameters(only_trainable=True):,}")
     return model, processor
 
 
@@ -544,7 +557,9 @@ def make_optimizer(model, args):
     vision = [p for p in visual.parameters() if p.requires_grad and id(p) not in merger_ids]
     visual_ids = {id(p) for p in visual.parameters()}
     lora = [p for p in model.parameters() if p.requires_grad and id(p) not in visual_ids]
-    groups = [{"params": lora, "lr": args.lr_lora}, {"params": merger, "lr": args.lr_merger}]
+    groups = [{"params": merger, "lr": args.lr_merger}]
+    if lora:
+        groups.insert(0, {"params": lora, "lr": args.lr_lora})
     if vision:
         groups.append({"params": vision, "lr": args.lr_vision})
     return torch.optim.AdamW(groups, weight_decay=args.weight_decay, eps=args.adam_eps)
@@ -553,7 +568,8 @@ def make_optimizer(model, args):
 def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions):
     path = Path(args.output_dir) / run_name.replace("/", "_") / str(checkpoint_label)
     path.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(path)
+    if isinstance(model, PeftModel):
+        model.save_pretrained(path)
     processor.save_pretrained(path)
     visual = get_qwenvl_model(model).visual
     # 视觉 LoRA 随 PEFT adapter 保存，visual.pt 仅保存全量训练的权重。
