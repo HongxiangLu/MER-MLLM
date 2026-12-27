@@ -12,6 +12,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.utils.data as data
+from peft import PeftModel
 from PIL import Image
 from sklearn.metrics import confusion_matrix
 
@@ -40,6 +41,8 @@ def add_training_arguments(p):
     p.add_argument("--lora-rank", type=int, default=8)
     p.add_argument("--lora-alpha", type=int, default=16)
     p.add_argument("--lora-dropout", type=float, default=0.05)
+    p.add_argument("--language-tuning", choices=("lora", "frozen"), default="lora",
+                   help="语言模型微调方式：注意力 LoRA 或完全冻结。")
     p.add_argument("--vision-tuning", choices=("full", "frozen", "lora"), default="full",
                    help="视觉主干微调方式：全量、冻结或注意力 LoRA。三种模式均训练 merger 和分类头。")
     p.add_argument("--load-in-4bit", action="store_true",
@@ -106,6 +109,7 @@ def load_checkpoint_config(args, emotions):
     saved = metadata["args"]
     for key in ("model_name", "num_frames", "image_size", "sampled_fps", "vision_tuning", "load_in_4bit"):
         setattr(args, key, saved[key])
+    args.language_tuning = saved.get("language_tuning", "lora")
     args.revision = metadata.get("base_commit") or saved["revision"]
     if args.precision == "auto":
         args.precision = saved["precision"]
@@ -281,16 +285,22 @@ def amp_context(args):
     return torch.autocast(device_type=torch.device(args.device).type, dtype=compute_dtype(args))
 
 
+def get_qwenvl_model(model):
+    return model.get_base_model() if isinstance(model, PeftModel) else model
+
+
 def make_optimizer(model, args):
-    base = model.get_base_model()
+    base = get_qwenvl_model(model)
     merger = list(base.visual.merger.parameters())
     merger_ids = {id(p) for p in merger}
     vision = [p for p in base.visual.parameters() if p.requires_grad and id(p) not in merger_ids]
+    lora = [p for p in base.model.parameters() if p.requires_grad]
     groups = [
-        {"params": [p for p in base.model.parameters() if p.requires_grad], "lr": args.lr_lora},
         {"params": merger, "lr": args.lr_merger},
         {"params": base.get_output_embeddings().parameters(), "lr": args.lr_head},
     ]
+    if lora:
+        groups.insert(0, {"params": lora, "lr": args.lr_lora})
     if vision:
         groups.append({"params": vision, "lr": args.lr_vision})
     return torch.optim.AdamW(groups, weight_decay=args.weight_decay, eps=args.adam_eps)
@@ -299,9 +309,10 @@ def make_optimizer(model, args):
 def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions):
     path = Path(args.output_dir) / run_name.replace("/", "_") / str(checkpoint_label)
     path.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(path, save_embedding_layers=False)
+    if isinstance(model, PeftModel):
+        model.save_pretrained(path, save_embedding_layers=False)
     processor.save_pretrained(path)
-    base = model.get_base_model()
+    base = get_qwenvl_model(model)
     # 视觉 LoRA 随 adapter 保存，非全量模式的 visual.pt 只需保存 merger。
     visual = base.visual if args.vision_tuning == "full" else base.visual.merger
     torch.save({k: v.detach().cpu() for k, v in visual.state_dict().items()}, path / "visual.pt")

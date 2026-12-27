@@ -43,21 +43,29 @@ def build_model_and_processor(args, num_classes):
             raise RuntimeError("视觉编码器不能参与 4-bit 量化。")
         base = prepare_model_for_kbit_training(base, use_gradient_checkpointing=False)
 
+    targets = []
+    if args.language_tuning == "lora":
+        targets.append(r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)")
+    if args.vision_tuning == "lora":
+        targets.append(r"visual\.blocks\.\d+\.attn\.(qkv|proj)")
+    if not targets:
+        # 不使用 PEFT 时手动冻结基座，保留损失到视觉侧的梯度路径。
+        model = base.requires_grad_(False)
+    elif path:
+        model = PeftModel.from_pretrained(base, path, is_trainable=False)
+    else:
+        model = get_peft_model(base, LoraConfig(
+            task_type=TaskType.CAUSAL_LM, r=args.lora_rank, lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout, bias="none", target_modules="|".join(targets)))
+
     visual = base.visual if args.vision_tuning == "full" else base.visual.merger
     classifier = base.get_output_embeddings()
     if path:
-        model = PeftModel.from_pretrained(base, path, is_trainable=False)
         visual.float().load_state_dict(torch.load(path / "visual.pt", map_location="cpu", weights_only=True))
         classifier.load_state_dict(torch.load(path / "classifier.pt", map_location="cpu", weights_only=True))
         model.requires_grad_(False).eval()
     else:
-        targets = r"model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)"
-        if args.vision_tuning == "lora":
-            targets += r"|visual\.blocks\.\d+\.attn\.(qkv|proj)"
-        model = get_peft_model(base, LoraConfig(
-            task_type=TaskType.CAUSAL_LM, r=args.lora_rank, lora_alpha=args.lora_alpha,
-            lora_dropout=args.lora_dropout, bias="none", target_modules=targets))
-        # PEFT 冻结了原始权重，三种模式均需训练 merger 和分类头。
+        # 所有微调组合均训练 merger 和分类头。
         visual.requires_grad_(True)
         classifier.requires_grad_(True)
         for p in model.parameters():
@@ -67,5 +75,8 @@ def build_model_and_processor(args, num_classes):
         model.to(args.device)
     if args.gradient_checkpointing and not args.eval_only:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    model.print_trainable_parameters()
+    if isinstance(model, PeftModel):
+        model.print_trainable_parameters()
+    else:
+        print(f"trainable params: {model.num_parameters(only_trainable=True):,}")
     return model, processor
