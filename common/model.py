@@ -15,6 +15,43 @@ def pool_visual_features(features, video_grid_thw, spatial_merge_unit):
     return torch.stack([clip.mean(dim=0) for clip in clips])
 
 
+class FusionHead(nn.Module):
+    def __init__(self, vision_size, hidden_size, num_classes):
+        super().__init__()
+        self.visual_norm = nn.LayerNorm(vision_size)
+        self.language_norm = nn.LayerNorm(hidden_size)
+        self.classifier = nn.Linear(vision_size + hidden_size, num_classes)
+
+    def forward(self, hidden_states, visual_features):
+        # 左填充下，最后一个提示 token 已能关注完整视频和分类指令。
+        visual = self.visual_norm(visual_features)
+        language = self.language_norm(hidden_states[:, -1, :])
+        return self.classifier(torch.cat([visual, language], dim=-1))
+
+
+def get_qwenvl_model(model):
+    return model.get_base_model() if isinstance(model, PeftModel) else model
+
+
+def forward_fusion(model, inputs):
+    base = get_qwenvl_model(model)
+    visual_features = None
+
+    def capture_visual(_module, args):
+        nonlocal visual_features
+        visual_features = pool_visual_features(args[0], inputs["video_grid_thw"], base.visual.spatial_merge_unit)
+
+    def pass_to_head(_module, args):
+        return args[0], visual_features
+
+    # 仅在本次前向中把 merger 输入的池化结果传给分类头，保留两条路径的梯度。
+    with (
+        base.visual.merger.register_forward_pre_hook(capture_visual),
+        base.get_output_embeddings().register_forward_pre_hook(pass_to_head),
+    ):
+        return model(**inputs).logits
+
+
 class EmotionHead(nn.Sequential):
     def __init__(self, hidden_size, num_classes):
         super().__init__(nn.LayerNorm(hidden_size), nn.Linear(hidden_size, num_classes))
