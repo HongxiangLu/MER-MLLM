@@ -1,4 +1,4 @@
-"""基于 Qwen2.5-VL 的多模态微表情分类模型。"""
+"""融合 Qwen2.5-VL 视觉特征与多模态特征的微表情分类模型。"""
 from pathlib import Path
 
 import torch
@@ -52,15 +52,6 @@ def forward_fusion(model, inputs):
         return model(**inputs).logits
 
 
-class EmotionHead(nn.Sequential):
-    def __init__(self, hidden_size, num_classes):
-        super().__init__(nn.LayerNorm(hidden_size), nn.Linear(hidden_size, num_classes))
-
-    def forward(self, hidden_states):
-        # 输入采用左填充，最后一个提示 token 已能关注完整视频和分类指令。
-        return super().forward(hidden_states[:, -1, :])
-
-
 def compute_dtype(args):
     return {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
 
@@ -82,7 +73,8 @@ def build_model_and_processor(args, num_classes):
     base = Qwen2_5_VLForConditionalGeneration.from_pretrained(args.model_name, **kwargs)
     base.config.use_cache = False
     # 保留 Qwen 的视频嵌入和多模态位置编码，仅替换末端的词表投影。
-    base.set_output_embeddings(EmotionHead(base.config.hidden_size, num_classes).to(args.device))
+    classifier = FusionHead(base.visual.config.hidden_size, base.config.hidden_size, num_classes)
+    base.set_output_embeddings(classifier.to(args.device))
     if args.load_in_4bit:
         if any("4bit" in type(m).__name__.lower() for m in base.visual.modules()):
             raise RuntimeError("视觉编码器不能参与 4-bit 量化。")
@@ -104,7 +96,6 @@ def build_model_and_processor(args, num_classes):
             lora_dropout=args.lora_dropout, bias="none", target_modules="|".join(targets)))
 
     visual = base.visual if args.vision_tuning == "full" else base.visual.merger
-    classifier = base.get_output_embeddings()
     if path:
         visual.float().load_state_dict(torch.load(path / "visual.pt", map_location="cpu", weights_only=True))
         classifier.load_state_dict(torch.load(path / "classifier.pt", map_location="cpu", weights_only=True))

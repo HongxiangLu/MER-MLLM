@@ -22,7 +22,7 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data-root", default="/home/yicheng/CASME3_ME_all/")
     p.add_argument("--label-file", default="cas(me)3_part_A_ME_label_JpgIndex_v1.xls")
-    p.add_argument("--output-dir", default="./checkpoints/casme3_qwen25vl_cls")
+    p.add_argument("--output-dir", default="./checkpoints/casme3_qwen25vl_fusion")
     p.add_argument("--loso", default="CASME3/spNO.1")
     p.add_argument("--run-all-loso", action="store_true")
     p.add_argument("--loso-shard-rank", type=int, default=int(os.environ.get("LOSO_SHARD_RANK", 0)))

@@ -104,7 +104,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", required=True, help="帧根目录，官方数据按 划分/片段/帧图像 存放")
     parser.add_argument("--annotation-dir", required=True, help="存放三份 DFME 官方 Excel 标注的目录")
-    parser.add_argument("--output-dir", default="./checkpoints/dfme_qwen25vl_cls")
+    parser.add_argument("--output-dir", default="./checkpoints/dfme_qwen25vl_fusion")
     parser.add_argument("--test-after-training", action="store_true", help="训练结束后用最佳 checkpoint 评估 Test A 和 Test B")
     parser.add_argument("--eval-split", choices=("train", "val", "testA", "testB", "test"), default="test",
                         help="仅用于 --eval-only，默认 test 同时评估 Test A 和 Test B")

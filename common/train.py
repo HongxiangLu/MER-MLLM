@@ -16,7 +16,7 @@ from peft import PeftModel
 from PIL import Image
 from sklearn.metrics import confusion_matrix
 
-from .model import build_model_and_processor, compute_dtype
+from .model import build_model_and_processor, compute_dtype, forward_fusion, get_qwenvl_model
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -66,7 +66,7 @@ def add_training_arguments(p):
     p.add_argument("--max-eval-batches", type=int, default=0)
     p.add_argument("--perfect-val-acc-stop", type=float, default=1.0)
     p.add_argument("--save-checkpoints", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--checkpoint-dir", default=None, help="待评估的 MLLM-CLS 检查点目录")
+    p.add_argument("--checkpoint-dir", default=None, help="待评估的 MLLM-Fusion 检查点目录")
     p.add_argument("--eval-only", action="store_true", help="加载检查点，仅执行评估")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default="cuda:0")
@@ -101,15 +101,15 @@ def set_seed(seed):
 
 def load_checkpoint_config(args, emotions):
     metadata = json.loads((Path(args.checkpoint_dir) / "run_config.json").read_text(encoding="utf-8"))
-    if metadata.get("model_type") != "MLLM-CLS":
-        raise ValueError("请使用 MLLM-CLS 分支保存的多模态分类检查点。")
+    if metadata.get("model_type") != "MLLM-Fusion":
+        raise ValueError("请使用 MLLM-Fusion 分支保存的融合分类检查点。")
     if metadata["class_names"] != class_names_by_id(emotions):
         raise ValueError("检查点的类别或类别顺序与当前数据集不一致。")
     # 复评沿用模型和输入配置，数据与输出路径由本次命令指定。
     saved = metadata["args"]
-    for key in ("model_name", "num_frames", "image_size", "sampled_fps", "vision_tuning", "load_in_4bit"):
+    for key in ("model_name", "num_frames", "image_size", "sampled_fps",
+                "vision_tuning", "language_tuning", "load_in_4bit"):
         setattr(args, key, saved[key])
-    args.language_tuning = saved.get("language_tuning", "lora")
     args.revision = metadata.get("base_commit") or saved["revision"]
     if args.precision == "auto":
         args.precision = saved["precision"]
@@ -285,10 +285,6 @@ def amp_context(args):
     return torch.autocast(device_type=torch.device(args.device).type, dtype=compute_dtype(args))
 
 
-def get_qwenvl_model(model):
-    return model.get_base_model() if isinstance(model, PeftModel) else model
-
-
 def make_optimizer(model, args):
     base = get_qwenvl_model(model)
     merger = list(base.visual.merger.parameters())
@@ -317,7 +313,7 @@ def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions
     visual = base.visual if args.vision_tuning == "full" else base.visual.merger
     torch.save({k: v.detach().cpu() for k, v in visual.state_dict().items()}, path / "visual.pt")
     torch.save(base.get_output_embeddings().state_dict(), path / "classifier.pt")
-    metadata = dict(model_type="MLLM-CLS", args=vars(args), loso=run_name, checkpoint_label=checkpoint_label,
+    metadata = dict(model_type="MLLM-Fusion", args=vars(args), loso=run_name, checkpoint_label=checkpoint_label,
                     class_names=class_names_by_id(emotions), instruction=build_instruction(emotions),
                     base_commit=getattr(base.config, "_commit_hash", None))
     (path / "run_config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -340,7 +336,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
             inputs = build_classification_inputs(batch["videos"], processor, args, emotions)
             labels = batch["labels"].to(args.device)
             with amp_context(args):
-                loss = nn.functional.cross_entropy(model(**inputs).logits, labels)
+                loss = nn.functional.cross_entropy(forward_fusion(model, inputs), labels)
             if not torch.isfinite(loss.detach()):
                 raise FloatingPointError("分类损失出现非有限值")
             scaler.scale(loss / args.grad_accum_steps).backward()
@@ -408,7 +404,7 @@ def evaluate(loader, model, processor, args, emotions, split_name="val"):
             break
         inputs = build_classification_inputs(batch["videos"], processor, args, emotions)
         with amp_context(args):
-            batch_preds = model(**inputs).logits.argmax(dim=-1).tolist()
+            batch_preds = forward_fusion(model, inputs).argmax(dim=-1).tolist()
         batch_targets = batch["labels"].tolist()
         preds.extend(batch_preds)
         targets.extend(batch_targets)
