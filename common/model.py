@@ -7,6 +7,14 @@ from torch import nn
 from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
 
 
+def pool_visual_features(features, video_grid_thw, spatial_merge_unit):
+    # 与 Vision 一样先做空间分组平均。窗口重排只改变视频内的顺序，不影响视频均值。
+    grouped = features.unflatten(0, (-1, spatial_merge_unit)).mean(dim=1)
+    lengths = video_grid_thw.prod(dim=1) // spatial_merge_unit
+    clips = grouped.split(lengths.tolist())
+    return torch.stack([clip.mean(dim=0) for clip in clips])
+
+
 class EmotionHead(nn.Sequential):
     def __init__(self, hidden_size, num_classes):
         super().__init__(nn.LayerNorm(hidden_size), nn.Linear(hidden_size, num_classes))
