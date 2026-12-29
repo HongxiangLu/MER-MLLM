@@ -1,4 +1,5 @@
-"""融合 Qwen2.5-VL 视觉特征与多模态特征的微表情分类模型。"""
+"""基于 Qwen2.5-VL 的融合分类和纯视觉分类。"""
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -10,6 +11,10 @@ from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditi
 def pool_visual_features(features, video_grid_thw, spatial_merge_unit):
     # 与 Vision 一样先做空间分组平均。窗口重排只改变视频内的顺序，不影响视频均值。
     grouped = features.unflatten(0, (-1, spatial_merge_unit)).mean(dim=1)
+    return pool_video_tokens(grouped, video_grid_thw, spatial_merge_unit)
+
+
+def pool_video_tokens(grouped, video_grid_thw, spatial_merge_unit):
     lengths = video_grid_thw.prod(dim=1) // spatial_merge_unit
     clips = grouped.split(lengths.tolist())
     return torch.stack([clip.mean(dim=0) for clip in clips])
@@ -29,8 +34,47 @@ class FusionHead(nn.Module):
         return self.classifier(torch.cat([visual, language], dim=-1))
 
 
+class VisionHead(nn.Sequential):
+    def __init__(self, vision_size, num_classes):
+        super().__init__(nn.LayerNorm(vision_size), nn.Linear(vision_size, num_classes))
+
+
+class SpatialMeanPool(nn.Module):
+    def __init__(self, group_size):
+        super().__init__()
+        self.group_size = group_size
+
+    def forward(self, features):
+        # Qwen 随后按空间组还原窗口顺序，每组需返回一个 token。
+        return features.unflatten(0, (-1, self.group_size)).mean(dim=1)
+
+
+class VisionClassifier(nn.Module):
+    def __init__(self, visual, classifier):
+        super().__init__()
+        self.visual = visual
+        self.classifier = classifier
+
+    def forward(self, pixel_values_videos, video_grid_thw):
+        features = self.visual(pixel_values_videos.to(self.visual.dtype), grid_thw=video_grid_thw)
+        pooled = pool_video_tokens(features, video_grid_thw, self.visual.spatial_merge_unit)
+        return self.classifier(pooled)
+
+
 def get_qwenvl_model(model):
     return model.get_base_model() if isinstance(model, PeftModel) else model
+
+
+@contextmanager
+def vision_only(model):
+    # ⑤-B 训练期间的验证只借用视觉主干和分类头，保存权重前必须恢复原 merger。
+    base = get_qwenvl_model(model)
+    merger = base.visual.merger
+    try:
+        base.visual.merger = SpatialMeanPool(base.visual.spatial_merge_unit)
+        yield VisionClassifier(base.visual, base.get_output_embeddings()).eval()
+    finally:
+        base.visual.merger = merger
 
 
 def forward_fusion(model, inputs, *, return_features=False):
@@ -41,11 +85,13 @@ def forward_fusion(model, inputs, *, return_features=False):
         nonlocal visual_features
         visual_features = pool_visual_features(args[0], inputs["video_grid_thw"], base.visual.spatial_merge_unit)
 
-    def pass_to_head(_module, args):
+    def pass_to_head(head, args):
         nonlocal video_features
         # 动作对齐读取分类头归一化之前的末 token，不需要保留所有层的输出。
         if return_features:
             video_features = args[0][:, -1, :]
+        if isinstance(head, VisionHead):
+            return (visual_features,)
         return args[0], visual_features
 
     # 仅在本次前向中把 merger 输入的池化结果传给分类头，保留两条路径的梯度。
@@ -86,7 +132,10 @@ def build_model_and_processor(args, num_classes):
     base = Qwen2_5_VLForConditionalGeneration.from_pretrained(args.model_name, **kwargs)
     base.config.use_cache = False
     # 保留 Qwen 的视频嵌入和多模态位置编码，仅替换末端的词表投影。
-    classifier = FusionHead(base.visual.config.hidden_size, base.config.hidden_size, num_classes)
+    if getattr(args, "au_variant", None) == "b":
+        classifier = VisionHead(base.visual.config.hidden_size, num_classes)
+    else:
+        classifier = FusionHead(base.visual.config.hidden_size, base.config.hidden_size, num_classes)
     base.set_output_embeddings(classifier.to(args.device))
     if args.load_in_4bit:
         if any("4bit" in type(m).__name__.lower() for m in base.visual.modules()):

@@ -18,7 +18,10 @@ from peft import PeftModel
 from PIL import Image
 from sklearn.metrics import confusion_matrix
 
-from .model import build_model_and_processor, compute_dtype, encode_action_texts, forward_fusion, get_qwenvl_model
+from .model import (
+    VisionClassifier, build_model_and_processor, compute_dtype, encode_action_texts, forward_fusion,
+    get_qwenvl_model, vision_only,
+)
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 AU_TEMPERATURE = 0.02
@@ -264,9 +267,20 @@ def class_names_by_id(emotions):
     return sorted(emotions, key=emotions.get)
 
 
-def build_instruction(emotions):
+def build_instruction(emotions, args=None):
+    variant = getattr(args, "au_variant", None)
+    if variant == "b":
+        return (
+            "Describe the subtle facial movements occurring in this video.\n"
+            "Identify which facial regions move and how they change."
+        )
     names = list(emotions)
     choices = ", ".join([*names[:-1], "or " + names[-1]])
+    if variant == "a":
+        return (
+            "Identify the subtle facial movements in this video and use them to determine the expressed emotion.\n"
+            f"Choose one category: {choices}."
+        )
     return (
         "A complete facial micro-expression clip is provided as sampled video frames. "
         "Which micro-expression is shown in this clip? "
@@ -283,8 +297,8 @@ def make_messages(instruction):
 
 
 def build_classification_inputs(videos, processor, args, emotions):
-    # 训练与推理共享同一段提示，序列在 assistant 的回答起点结束。
-    messages = make_messages(build_instruction(emotions))
+    # 视频侧只提供固定指令，序列在 assistant 的回答起点结束。
+    messages = make_messages(build_instruction(emotions, args))
     prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     inputs = processor(text=[prompt] * len(videos), videos=videos, fps=args.sampled_fps, padding=True,
                        return_tensors="pt", do_resize=False, input_data_format="channels_last")
@@ -467,13 +481,28 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
 @torch.no_grad()
 def evaluate(loader, model, processor, args, emotions, split_name="val"):
     model.eval()
+    if getattr(args, "au_variant", None) == "b" and not isinstance(model, VisionClassifier):
+        with vision_only(model) as visual:
+            return evaluate_batches(loader, visual, processor.image_processor, args, emotions, split_name)
+    return evaluate_batches(loader, model, processor, args, emotions, split_name)
+
+
+def evaluate_batches(loader, model, processor, args, emotions, split_name):
     preds, targets, samples = [], [], []
     for step, batch in enumerate(loader):
         if args.max_eval_batches > 0 and step >= args.max_eval_batches:
             break
-        inputs = build_classification_inputs(batch["videos"], processor, args, emotions)
-        with amp_context(args):
-            batch_preds = forward_fusion(model, inputs).argmax(dim=-1).tolist()
+        if isinstance(model, VisionClassifier):
+            inputs = processor(images=None, videos=batch["videos"], return_tensors="pt",
+                               do_resize=False, input_data_format="channels_last")
+            inputs = move_to_device(inputs, args.device)
+            with amp_context(args):
+                logits = model(**inputs)
+        else:
+            inputs = build_classification_inputs(batch["videos"], processor, args, emotions)
+            with amp_context(args):
+                logits = forward_fusion(model, inputs)
+        batch_preds = logits.argmax(dim=-1).tolist()
         batch_targets = batch["labels"].tolist()
         preds.extend(batch_preds)
         targets.extend(batch_targets)

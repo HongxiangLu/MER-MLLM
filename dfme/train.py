@@ -78,9 +78,9 @@ class DFMEDataset(Dataset):
 def train(args):
     train_rows, val_rows, args.val_subjects = split_train_subjects(read_split(args, "train"))
     print(f"DFME 训练样本 {len(train_rows)}，验证样本 {len(val_rows)}")
-    print(json.dumps(dict(arguments=vars(args), instruction=build_instruction(EMOTIONS)),
+    print(json.dumps(dict(arguments=vars(args), instruction=build_instruction(EMOTIONS, args)),
                      ensure_ascii=False, indent=2), flush=True)
-    train_ds = DFMEDataset(args, train_rows)
+    train_ds = DFMEDataset(args, train_rows, with_au=args.au_variant in ("a", "b"))
     val_ds = DFMEDataset(args, val_rows)
     return run_split(args, "DFME", train_ds, val_ds, EMOTIONS)
 
@@ -110,7 +110,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", required=True, help="帧根目录，官方数据按 划分/片段/帧图像 存放")
     parser.add_argument("--annotation-dir", required=True, help="存放三份 DFME 官方 Excel 标注的目录")
-    parser.add_argument("--output-dir", default="./checkpoints/dfme_qwen25vl_fusion")
+    parser.add_argument("--output-dir")
+    parser.add_argument("--au-variant", choices=("none", "a", "b"),
+                        help="默认 none 沿用 Fusion，a 为动作对齐融合分类，b 为动作对齐纯视觉分类")
     parser.add_argument("--test-after-training", action="store_true", help="训练结束后用最佳 checkpoint 评估 Test A 和 Test B")
     parser.add_argument("--eval-split", choices=("train", "val", "testA", "testB", "test"), default="test",
                         help="仅用于 --eval-only，默认 test 同时评估 Test A 和 Test B")
@@ -119,7 +121,14 @@ def main():
     args = parse_training_args(parser)
     if args.test_after_training and not args.save_checkpoints:
         parser.error("--test-after-training 需要保存 checkpoint。")
+    if not args.eval_only:
+        args.au_variant = args.au_variant or "none"
+        if args.au_variant == "b" and args.vision_tuning != "full":
+            parser.error("方案⑤-B 的纯视觉复评需要完整视觉权重，请使用 --vision-tuning full。")
     metadata = prepare_training(args, EMOTIONS)
+    if not args.output_dir:
+        suffix = f"clip_{args.au_variant}" if args.au_variant in ("a", "b") else "fusion"
+        args.output_dir = f"./checkpoints/dfme_qwen25vl_{suffix}"
     if args.eval_only:
         evaluate_splits(args, metadata, args.eval_split)
         return
