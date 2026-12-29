@@ -10,6 +10,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from .annotations import read_annotations
+from .au import parse_actions
 from common.model import build_model_and_processor
 from common.train import (
     add_training_arguments, build_instruction, collate_fn, evaluate, parse_training_args,
@@ -23,19 +24,19 @@ EMOTIONS = {
 
 
 def read_split(args, split):
-    return [(clip, row.Subject, row.EmotionId) for clip, row in read_annotations(args.annotation_dir, split)]
+    return list(read_annotations(args.annotation_dir, split))
 
 
 def split_train_subjects(rows, val_subjects=None):
     # 训练时用固定种子划分，独立评估时沿用检查点中的验证被试名单。
     if val_subjects is None:
-        subjects = sorted({subject for _, subject, _ in rows})
+        subjects = sorted({row.Subject for _, row in rows})
         if len(subjects) < 2:
             raise ValueError("按被试划分训练集与验证集至少需要两名被试。")
         val_subjects = random.Random(42).sample(subjects, max(1, round(len(subjects) * 0.1)))
     held_out = set(val_subjects)
-    train = [row for row in rows if row[1] not in held_out]
-    val = [row for row in rows if row[1] in held_out]
+    train = [(clip, row) for clip, row in rows if row.Subject not in held_out]
+    val = [(clip, row) for clip, row in rows if row.Subject in held_out]
     return train, val, sorted(held_out)
 
 
@@ -51,12 +52,14 @@ def sample_frames(directory, count):
 
 
 class DFMEDataset(Dataset):
-    def __init__(self, args, rows):
+    def __init__(self, args, rows, *, with_au=False):
         self.image_size = args.image_size
+        # 只为划分后的训练子集解析动作，按样本索引查标注时无需读取视频。
+        self.actions = [parse_actions(row.AU) for _, row in rows] if with_au else None
         self.samples = []
-        for clip, _, label in rows:
+        for clip, row in rows:
             paths = sample_frames(Path(args.data_root) / clip, args.num_frames)
-            self.samples.append((clip, label, paths))
+            self.samples.append((clip, row.EmotionId, paths))
 
     def __len__(self):
         return len(self.samples)
