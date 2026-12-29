@@ -205,6 +205,10 @@ def build_train_sampler(dataset, args, num_classes):
     num_samples = args.max_train_iters * args.batch_size if args.max_train_iters > 0 else len(dataset)
     print("训练样本数", counts.tolist(), "均衡采样", args.balanced_sampling)
 
+    # 动作监督的采样顺序独立于分类头初始化和模板抽取。
+    generator = None
+    if getattr(dataset, "actions", None) is not None:
+        generator = torch.Generator().manual_seed(args.seed)
     if args.balanced_sampling:
         # 类别权重只影响采样概率，分类损失仍按样本等权计算。
         safe_counts = np.maximum(counts, 1.0)
@@ -212,12 +216,17 @@ def build_train_sampler(dataset, args, num_classes):
         weights = (weights / max(weights.mean(), 1e-8)).astype(np.float32)
         print("采样权重", weights.tolist())
         sample_weights = torch.tensor(weights[labels], dtype=torch.double)
-        return data.WeightedRandomSampler(sample_weights, num_samples=num_samples, replacement=True)
+        sampler = data.WeightedRandomSampler(sample_weights, num_samples=num_samples, replacement=True,
+                                             generator=generator)
+    elif args.max_train_iters > 0:
+        sampler = data.RandomSampler(dataset, replacement=True, num_samples=num_samples, generator=generator)
+    elif generator is not None:
+        sampler = data.RandomSampler(dataset, generator=generator)
+    else:
+        return None
 
-    if args.max_train_iters > 0:
-        return data.RandomSampler(dataset, replacement=True, num_samples=num_samples)
-
-    return None
+    # DataLoader 和候选窗口共用同一份索引，只提前采样索引，不预加载视频。
+    return list(sampler) if generator is not None else sampler
 
 
 def move_to_device(inputs, device):

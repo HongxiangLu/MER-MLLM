@@ -10,7 +10,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from .annotations import read_annotations
-from .au import parse_actions
+from .au import build_candidates, parse_actions
 from common.model import build_model_and_processor
 from common.train import (
     add_training_arguments, build_instruction, collate_fn, evaluate, parse_training_args,
@@ -66,6 +66,9 @@ class DFMEDataset(Dataset):
 
     def get_labels(self):
         return [label for _, label, _ in self.samples]
+
+    def get_au_candidates(self, indices, rng):
+        return build_candidates((self.actions[i] for i in indices), rng)
 
     def __getitem__(self, index):
         clip, label, paths = self.samples[index]

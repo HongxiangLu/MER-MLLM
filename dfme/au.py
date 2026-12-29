@@ -71,3 +71,16 @@ def describe_actions(actions, template):
     phrases = [PHRASES[action] for action in actions]
     description = phrases[0] if len(phrases) == 1 else "a combination of " + ", ".join(phrases)
     return template.format(description)
+
+
+def build_candidates(action_groups, rng):
+    # 同一窗口只为每个动作集合抽一次模板，描述沿用首次出现时的标注顺序。
+    columns = {}
+    texts, targets = [], []
+    for actions in action_groups:
+        key = frozenset(actions)
+        if key not in columns:
+            columns[key] = len(texts)
+            texts.append(describe_actions(actions, rng.choice(TEMPLATES)))
+        targets.append(columns[key])
+    return texts, targets
