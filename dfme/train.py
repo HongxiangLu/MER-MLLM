@@ -10,7 +10,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from .annotations import read_annotations
-from .au import build_candidates, parse_actions
+from .au import AU_SOURCE, build_candidates, parse_actions
 from common.model import build_model_and_processor
 from common.train import (
     add_training_arguments, build_instruction, collate_fn, evaluate, parse_training_args,
@@ -77,10 +77,13 @@ class DFMEDataset(Dataset):
 
 def train(args):
     train_rows, val_rows, args.val_subjects = split_train_subjects(read_split(args, "train"))
+    with_au = args.au_variant in ("a", "b")
+    if with_au:
+        args.au_source = AU_SOURCE
     print(f"DFME 训练样本 {len(train_rows)}，验证样本 {len(val_rows)}")
     print(json.dumps(dict(arguments=vars(args), instruction=build_instruction(EMOTIONS, args)),
                      ensure_ascii=False, indent=2), flush=True)
-    train_ds = DFMEDataset(args, train_rows, with_au=args.au_variant in ("a", "b"))
+    train_ds = DFMEDataset(args, train_rows, with_au=with_au)
     val_ds = DFMEDataset(args, val_rows)
     return run_split(args, "DFME", train_ds, val_ds, EMOTIONS)
 

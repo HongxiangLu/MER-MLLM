@@ -3,9 +3,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import torch
+from accelerate import init_empty_weights
 from peft import LoraConfig, PeftModel, TaskType, get_peft_model, prepare_model_for_kbit_training
 from torch import nn
-from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
+from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2VLImageProcessor, Qwen2_5_VLForConditionalGeneration
+from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLVisionConfig
+from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VisionTransformerPretrainedModel
 
 
 def pool_visual_features(features, video_grid_thw, spatial_merge_unit):
@@ -115,8 +118,25 @@ def compute_dtype(args):
     return {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
 
 
+def load_vision_classifier(path, args, num_classes):
+    # ⑤-B 独立复评直接从检查点恢复视觉主干，不加载语言基座、分词器或 LoRA。
+    processor = Qwen2VLImageProcessor.from_pretrained(path)
+    config = Qwen2_5_VLVisionConfig.from_dict(args.vision_config, attn_implementation="sdpa")
+    with init_empty_weights(include_buffers=False):
+        visual = Qwen2_5_VisionTransformerPretrainedModel(config)
+    visual.merger = SpatialMeanPool(visual.spatial_merge_unit)
+    state = torch.load(path / "visual.pt", map_location="cpu", weights_only=True, mmap=True)
+    visual.load_state_dict({k: v for k, v in state.items() if not k.startswith("merger.")}, assign=True)
+    classifier = VisionHead(config.hidden_size, num_classes)
+    classifier.load_state_dict(torch.load(path / "classifier.pt", map_location="cpu", weights_only=True))
+    model = VisionClassifier(visual, classifier).requires_grad_(False).eval()
+    return model.to(args.device), processor
+
+
 def build_model_and_processor(args, num_classes):
     path = Path(args.checkpoint_dir) if args.checkpoint_dir else None
+    if path and getattr(args, "au_variant", None) == "b":
+        return load_vision_classifier(path, args, num_classes)
     processor = AutoProcessor.from_pretrained(path or args.model_name, revision=args.revision)
     processor.tokenizer.padding_side = "left"
     if processor.tokenizer.pad_token_id is None:
