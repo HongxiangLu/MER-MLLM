@@ -33,15 +33,19 @@ def get_qwenvl_model(model):
     return model.get_base_model() if isinstance(model, PeftModel) else model
 
 
-def forward_fusion(model, inputs):
+def forward_fusion(model, inputs, *, return_features=False):
     base = get_qwenvl_model(model)
-    visual_features = None
+    visual_features = video_features = None
 
     def capture_visual(_module, args):
         nonlocal visual_features
         visual_features = pool_visual_features(args[0], inputs["video_grid_thw"], base.visual.spatial_merge_unit)
 
     def pass_to_head(_module, args):
+        nonlocal video_features
+        # 动作对齐读取分类头归一化之前的末 token，不需要保留所有层的输出。
+        if return_features:
+            video_features = args[0][:, -1, :]
         return args[0], visual_features
 
     # 仅在本次前向中把 merger 输入的池化结果传给分类头，保留两条路径的梯度。
@@ -49,7 +53,16 @@ def forward_fusion(model, inputs):
         base.visual.merger.register_forward_pre_hook(capture_visual),
         base.get_output_embeddings().register_forward_pre_hook(pass_to_head),
     ):
-        return model(**inputs).logits
+        logits = model(**inputs).logits
+    return (logits, video_features) if return_features else logits
+
+
+def encode_action_texts(model, inputs):
+    # 与视频共用已注入 LoRA 的解码器，纯文本跳过视觉模块和情绪分类头。
+    base = get_qwenvl_model(model)
+    positions, _ = base.get_rope_index(input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"])
+    output = base.get_decoder()(**inputs, position_ids=positions, use_cache=False, return_dict=True)
+    return output.last_hidden_state[:, -1, :]
 
 
 def compute_dtype(args):

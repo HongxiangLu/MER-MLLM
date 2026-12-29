@@ -288,6 +288,12 @@ def build_classification_inputs(videos, processor, args, emotions):
     return move_to_device(inputs, args.device)
 
 
+def build_action_inputs(texts, processor, device):
+    # 与视频侧共用左填充，完整英文句子直接分词，以句末标点作为读出位置。
+    inputs = processor.tokenizer(texts, padding=True, add_special_tokens=False, return_tensors="pt")
+    return move_to_device(inputs, device)
+
+
 def amp_context(args):
     if args.precision == "fp32":
         return contextlib.nullcontext()
