@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import gc
 import json
+import math
 import os
 import random
 import sys
@@ -11,14 +12,16 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.utils.data as data
 from peft import PeftModel
 from PIL import Image
 from sklearn.metrics import confusion_matrix
 
-from .model import build_model_and_processor, compute_dtype, forward_fusion, get_qwenvl_model
+from .model import build_model_and_processor, compute_dtype, encode_action_texts, forward_fusion, get_qwenvl_model
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+AU_TEMPERATURE = 0.02
 
 
 def add_training_arguments(p):
@@ -334,6 +337,27 @@ def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions
     (path / "run_config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
 
+def action_loss(video_features, text_features, targets):
+    # 单向视频到文本。多段视频可以共享同一正列，两侧都保留梯度。
+    video = F.normalize(video_features.float(), dim=-1)
+    text = F.normalize(text_features.float(), dim=-1)
+    return F.cross_entropy((video @ text.T) / AU_TEMPERATURE, targets)
+
+
+def joint_loss(model, inputs, labels, action_inputs, targets, progress, args):
+    with amp_context(args):
+        logits, video = forward_fusion(model, inputs, return_features=True)
+        # 窗口内只共享分词结果，每个微批次重新编码，反传后即可释放计算图。
+        text = encode_action_texts(model, action_inputs)
+        ce = F.cross_entropy(logits, labels)
+    au = action_loss(video, text, targets)
+    loss = (2 - progress) * au
+    # 首次更新不为分类头产生零梯度，避免 AdamW 对它施加权重衰减。
+    if progress > 0:
+        loss = loss + progress * ce
+    return loss, ce.detach(), au.detach()
+
+
 def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_callback=None):
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -343,17 +367,38 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
     total_loss, total_steps, skipped, failures, pending = 0.0, 0, 0, 0, 0
     reason, last_iter = "completed", 0
     next_eval = args.eval_every_iters if args.eval_every_iters > 0 else None
+    with_au = getattr(loader.dataset, "actions", None) is not None
+    updates, skip_until = 0, 0
+    if with_au:
+        template_rng = random.Random(args.seed)
+        total_updates = math.ceil(total_iters / args.grad_accum_steps)
+        window_size = args.batch_size * args.grad_accum_steps
     for step, batch in enumerate(loader, 1):
         if step > total_iters:
             break
         last_iter = step
+        if step <= skip_until:
+            skipped += 1
+            continue
         try:
             inputs = build_classification_inputs(batch["videos"], processor, args, emotions)
             labels = batch["labels"].to(args.device)
-            with amp_context(args):
-                loss = nn.functional.cross_entropy(forward_fusion(model, inputs), labels)
+            if with_au:
+                if pending == 0:
+                    start = (step - 1) * args.batch_size
+                    indices = loader.sampler[start:start + window_size]
+                    texts, columns = loader.dataset.get_au_candidates(indices, template_rng)
+                    action_inputs = build_action_inputs(texts, processor, args.device)
+                    targets = torch.tensor(columns, device=args.device)
+                    progress = updates / total_updates
+                offset = pending * args.batch_size
+                loss, ce, au = joint_loss(model, inputs, labels, action_inputs,
+                                          targets[offset:offset + len(labels)], progress, args)
+            else:
+                with amp_context(args):
+                    loss = F.cross_entropy(forward_fusion(model, inputs), labels)
             if not torch.isfinite(loss.detach()):
-                raise FloatingPointError("分类损失出现非有限值")
+                raise FloatingPointError("训练损失出现非有限值")
             scaler.scale(loss / args.grad_accum_steps).backward()
             pending += 1
             value = loss.item()
@@ -372,13 +417,19 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
                     raise FloatingPointError("梯度范数出现非有限值")
                 scaler.step(optimizer)
                 scaler.update()
+                updates += 1
                 optimizer.zero_grad(set_to_none=True)
                 pending = 0
-            failures = 0
+            if did_step or not with_au:
+                failures = 0
             total_loss += value
             total_steps += 1
             if args.log_every > 0 and (step == 1 or step % args.log_every == 0):
-                print(f"iter={step}/{total_iters} loss={total_loss/total_steps:.4f} ce={value:.4f} skipped={skipped}", flush=True)
+                details = f"ce={value:.4f}"
+                if with_au:
+                    details = (f"total={value:.4f} ce={ce.item():.4f} au={au.item():.4f} K={len(texts)} "
+                               f"w_ce={progress:.6f} w_au={2-progress:.6f} updates={updates}")
+                print(f"iter={step}/{total_iters} loss={total_loss/total_steps:.4f} {details} skipped={skipped}", flush=True)
             if args.empty_cache_every > 0 and step % args.empty_cache_every == 0:
                 cleanup_cuda()
             if eval_callback and next_eval is not None and did_step and step >= next_eval:
@@ -394,6 +445,9 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
         except (FloatingPointError, torch.OutOfMemoryError) as exc:
             if not args.skip_nonfinite_batches:
                 raise
+            if with_au:
+                # 前面累积的梯度也会被清空，后续视频不能错用这一窗口的正列。
+                skip_until = math.ceil(step / args.grad_accum_steps) * args.grad_accum_steps
             optimizer.zero_grad(set_to_none=True)
             pending = 0
             skipped += 1
@@ -405,7 +459,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
                 reason = "unstable"
                 break
     optimizer.zero_grad(set_to_none=True)
-    if total_steps == 0:
+    if total_steps == 0 or (with_au and updates == 0):
         raise RuntimeError("没有成功完成的训练批次，请检查显存占用和训练数据。")
     return total_loss / total_steps, reason, last_iter
 
