@@ -379,17 +379,21 @@ def action_loss(video_features, text_features, targets):
     return F.cross_entropy((video @ text.T) / AU_TEMPERATURE, targets)
 
 
-def joint_loss(model, inputs, labels, action_inputs, targets, progress, args):
+def get_loss_weights(progress):
+    return progress, 2 - progress
+
+
+def joint_loss(model, inputs, labels, action_inputs, targets, w_ce, w_au, args):
     with amp_context(args):
         logits, video = forward_fusion(model, inputs, return_features=True)
         # 窗口内只共享分词结果，每个微批次重新编码，反传后即可释放计算图。
         text = encode_action_texts(model, action_inputs)
         ce = F.cross_entropy(logits, labels)
     au = action_loss(video, text, targets)
-    loss = (2 - progress) * au
-    # 首次更新不为分类头产生零梯度，避免 AdamW 对它施加权重衰减。
-    if progress > 0:
-        loss = loss + progress * ce
+    loss = w_au * au
+    # 分类权重为零时不连接分类头，避免 AdamW 对它施加权重衰减。
+    if w_ce > 0:
+        loss = loss + w_ce * ce
     return loss, ce.detach(), au.detach()
 
 
@@ -428,10 +432,10 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
                     texts, columns = loader.dataset.get_au_candidates(indices, template_rng)
                     action_inputs = build_action_inputs(texts, processor, args.device)
                     targets = torch.tensor(columns, device=args.device)
-                    progress = updates / total_updates
+                    w_ce, w_au = get_loss_weights(updates / total_updates)
                 offset = pending * args.batch_size
                 loss, ce, au = joint_loss(model, inputs, labels, action_inputs,
-                                          targets[offset:offset + len(labels)], progress, args)
+                                          targets[offset:offset + len(labels)], w_ce, w_au, args)
             else:
                 with amp_context(args):
                     loss = F.cross_entropy(forward_fusion(model, inputs), labels)
@@ -467,7 +471,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
                 details = f"ce={value:.4f}"
                 if with_au:
                     details = (f"total={value:.4f} ce={ce.item():.4f} au={au.item():.4f} K={len(texts)} "
-                               f"w_ce={progress:.6f} w_au={2-progress:.6f} updates={updates}")
+                               f"w_ce={w_ce:.6f} w_au={w_au:.6f} updates={updates}")
                 print(f"iter={step}/{total_iters} loss={total_loss/total_steps:.4f} {details} skipped={skipped}", flush=True)
             if args.empty_cache_every > 0 and step % args.empty_cache_every == 0:
                 cleanup_cuda()
