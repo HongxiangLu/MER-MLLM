@@ -1,6 +1,7 @@
 """按 DFME 官方标注和 CCAC 固定划分训练七分类模型。"""
 import argparse
 import json
+import math
 import random
 import re
 from pathlib import Path
@@ -116,6 +117,8 @@ def main():
     parser.add_argument("--output-dir")
     parser.add_argument("--clip-scheme", "--au-variant", choices=("none", "a", "b"),
                         help="默认 none 沿用 Fusion，a 为动作对齐融合分类，b 为动作对齐纯视觉分类")
+    parser.add_argument("--clip-weight", type=float,
+                        help="方案 a、b 训练时固定对比损失权重，分类权重为 1。省略时沿用渐进式权重")
     parser.add_argument("--test-after-training", action="store_true", help="训练结束后用最佳 checkpoint 评估 Test A 和 Test B")
     parser.add_argument("--eval-split", choices=("train", "val", "testA", "testB", "test"), default="test",
                         help="仅用于 --eval-only，默认 test 同时评估 Test A 和 Test B")
@@ -124,6 +127,11 @@ def main():
     args = parse_training_args(parser)
     if args.test_after_training and not args.save_checkpoints:
         parser.error("--test-after-training 需要保存 checkpoint。")
+    if args.clip_weight is not None:
+        if args.eval_only or args.clip_scheme not in ("a", "b"):
+            parser.error("--clip-weight 仅用于训练 --clip-scheme a 或 b。")
+        if not math.isfinite(args.clip_weight) or args.clip_weight <= 0:
+            parser.error("--clip-weight 必须为有限正数。")
     if not args.eval_only:
         args.clip_scheme = args.clip_scheme or "none"
         if args.clip_scheme == "b" and args.vision_tuning != "full":

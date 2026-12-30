@@ -361,12 +361,18 @@ def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions
                     class_names=class_names_by_id(emotions), instruction=build_instruction(emotions, args),
                     base_commit=getattr(base.config, "_commit_hash", None))
     if scheme != "none":
-        metadata["au_alignment"] = dict(
+        alignment = dict(
             temperature=AU_TEMPERATURE, direction="video_to_text", pooling="last_token", normalization="l2",
             text_input="plain_sentence_without_special_tokens", candidates="unique_action_sets_per_update",
             template_sampling="uniform_per_action_set_per_update", seed=args.seed,
-            progress="completed_updates / planned_updates", loss="p * CE + (2 - p) * AU",
         )
+        if args.clip_weight is None:
+            alignment.update(weighting="progressive", progress="completed_updates / planned_updates",
+                             loss="p * CE + (2 - p) * AU")
+        else:
+            alignment.update(weighting="fixed", ce_weight=1.0, au_weight=args.clip_weight,
+                             loss=f"CE + {args.clip_weight} * AU")
+        metadata["au_alignment"] = alignment
     if scheme == "b":
         metadata["vision_config"] = base.visual.config.to_dict()
     (path / "run_config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -379,8 +385,10 @@ def action_loss(video_features, text_features, targets):
     return F.cross_entropy((video @ text.T) / AU_TEMPERATURE, targets)
 
 
-def get_loss_weights(progress):
-    return progress, 2 - progress
+def get_loss_weights(progress, clip_weight):
+    if clip_weight is None:
+        return progress, 2 - progress
+    return 1.0, clip_weight
 
 
 def joint_loss(model, inputs, labels, action_inputs, targets, w_ce, w_au, args):
@@ -432,7 +440,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
                     texts, columns = loader.dataset.get_au_candidates(indices, template_rng)
                     action_inputs = build_action_inputs(texts, processor, args.device)
                     targets = torch.tensor(columns, device=args.device)
-                    w_ce, w_au = get_loss_weights(updates / total_updates)
+                    w_ce, w_au = get_loss_weights(updates / total_updates, args.clip_weight)
                 offset = pending * args.batch_size
                 loss, ce, au = joint_loss(model, inputs, labels, action_inputs,
                                           targets[offset:offset + len(labels)], w_ce, w_au, args)
@@ -470,8 +478,10 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
             if args.log_every > 0 and (step == 1 or step % args.log_every == 0):
                 details = f"ce={value:.4f}"
                 if with_au:
+                    # 固定权重保留用户指定的精度，避免小权重在日志中显示为零。
+                    au_weight_text = f"{w_au:.6f}" if args.clip_weight is None else str(w_au)
                     details = (f"total={value:.4f} ce={ce.item():.4f} au={au.item():.4f} K={len(texts)} "
-                               f"w_ce={w_ce:.6f} w_au={w_au:.6f} updates={updates}")
+                               f"w_ce={w_ce:.6f} w_au={au_weight_text} updates={updates}")
                 print(f"iter={step}/{total_iters} loss={total_loss/total_steps:.4f} {details} skipped={skipped}", flush=True)
             if args.empty_cache_every > 0 and step % args.empty_cache_every == 0:
                 cleanup_cuda()
