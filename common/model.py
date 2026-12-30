@@ -135,7 +135,7 @@ def load_vision_classifier(path, args, num_classes):
 
 def build_model_and_processor(args, num_classes):
     path = Path(args.checkpoint_dir) if args.checkpoint_dir else None
-    if path and getattr(args, "au_variant", None) == "b":
+    if path and getattr(args, "clip_scheme", None) == "b":
         return load_vision_classifier(path, args, num_classes)
     processor = AutoProcessor.from_pretrained(path or args.model_name, revision=args.revision)
     processor.tokenizer.padding_side = "left"
@@ -152,7 +152,7 @@ def build_model_and_processor(args, num_classes):
     base = Qwen2_5_VLForConditionalGeneration.from_pretrained(args.model_name, **kwargs)
     base.config.use_cache = False
     # 保留 Qwen 的视频嵌入和多模态位置编码，仅替换末端的词表投影。
-    if getattr(args, "au_variant", None) == "b":
+    if getattr(args, "clip_scheme", None) == "b":
         classifier = VisionHead(base.visual.config.hidden_size, num_classes)
     else:
         classifier = FusionHead(base.visual.config.hidden_size, base.config.hidden_size, num_classes)

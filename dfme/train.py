@@ -77,7 +77,7 @@ class DFMEDataset(Dataset):
 
 def train(args):
     train_rows, val_rows, args.val_subjects = split_train_subjects(read_split(args, "train"))
-    with_au = args.au_variant in ("a", "b")
+    with_au = args.clip_scheme in ("a", "b")
     if with_au:
         args.au_source = AU_SOURCE
     print(f"DFME 训练样本 {len(train_rows)}，验证样本 {len(val_rows)}")
@@ -114,7 +114,7 @@ def main():
     parser.add_argument("--data-root", required=True, help="帧根目录，官方数据按 划分/片段/帧图像 存放")
     parser.add_argument("--annotation-dir", required=True, help="存放三份 DFME 官方 Excel 标注的目录")
     parser.add_argument("--output-dir")
-    parser.add_argument("--au-variant", choices=("none", "a", "b"),
+    parser.add_argument("--clip-scheme", "--au-variant", choices=("none", "a", "b"),
                         help="默认 none 沿用 Fusion，a 为动作对齐融合分类，b 为动作对齐纯视觉分类")
     parser.add_argument("--test-after-training", action="store_true", help="训练结束后用最佳 checkpoint 评估 Test A 和 Test B")
     parser.add_argument("--eval-split", choices=("train", "val", "testA", "testB", "test"), default="test",
@@ -125,12 +125,12 @@ def main():
     if args.test_after_training and not args.save_checkpoints:
         parser.error("--test-after-training 需要保存 checkpoint。")
     if not args.eval_only:
-        args.au_variant = args.au_variant or "none"
-        if args.au_variant == "b" and args.vision_tuning != "full":
+        args.clip_scheme = args.clip_scheme or "none"
+        if args.clip_scheme == "b" and args.vision_tuning != "full":
             parser.error("方案⑤-B 的纯视觉复评需要完整视觉权重，请使用 --vision-tuning full。")
     metadata = prepare_training(args, EMOTIONS)
     if not args.output_dir:
-        suffix = f"clip_{args.au_variant}" if args.au_variant in ("a", "b") else "fusion"
+        suffix = f"clip_{args.clip_scheme}" if args.clip_scheme in ("a", "b") else "fusion"
         args.output_dir = f"./checkpoints/dfme_qwen25vl_{suffix}"
     if args.eval_only:
         evaluate_splits(args, metadata, args.eval_split)

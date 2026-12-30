@@ -109,18 +109,18 @@ def set_seed(seed):
 def load_checkpoint_config(args, emotions):
     metadata = json.loads((Path(args.checkpoint_dir) / "run_config.json").read_text(encoding="utf-8"))
     saved = metadata["args"]
-    variant = saved.get("au_variant", "none")
-    if variant not in MODEL_TYPES or metadata.get("model_type") != MODEL_TYPES[variant]:
+    scheme = saved.get("clip_scheme", saved.get("au_variant", "none"))
+    if scheme not in MODEL_TYPES or metadata.get("model_type") != MODEL_TYPES[scheme]:
         raise ValueError("检查点的模型类型不支持或与动作监督方案不一致。")
-    if getattr(args, "au_variant", "none") not in (None, variant):
-        raise ValueError(f"当前方案与检查点 {MODEL_TYPES[variant]} 不一致。")
+    if getattr(args, "clip_scheme", "none") not in (None, scheme):
+        raise ValueError(f"当前方案与检查点 {MODEL_TYPES[scheme]} 不一致。")
     if metadata["class_names"] != class_names_by_id(emotions):
         raise ValueError("检查点的类别或类别顺序与当前数据集不一致。")
     # 复评沿用模型和输入配置，数据与输出路径由本次命令指定。
-    if hasattr(args, "au_variant"):
-        args.au_variant = variant
+    if hasattr(args, "clip_scheme"):
+        args.clip_scheme = scheme
     args.instruction = metadata["instruction"]
-    if variant == "b":
+    if scheme == "b":
         args.vision_config = metadata["vision_config"]
     for key in ("model_name", "num_frames", "image_size", "sampled_fps",
                 "vision_tuning", "language_tuning", "load_in_4bit"):
@@ -279,15 +279,15 @@ def class_names_by_id(emotions):
 def build_instruction(emotions, args=None):
     if getattr(args, "instruction", None):
         return args.instruction
-    variant = getattr(args, "au_variant", None)
-    if variant == "b":
+    scheme = getattr(args, "clip_scheme", None)
+    if scheme == "b":
         return (
             "Describe the subtle facial movements occurring in this video.\n"
             "Identify which facial regions move and how they change."
         )
     names = list(emotions)
     choices = ", ".join([*names[:-1], "or " + names[-1]])
-    if variant == "a":
+    if scheme == "a":
         return (
             "Identify the subtle facial movements in this video and use them to determine the expressed emotion.\n"
             f"Choose one category: {choices}."
@@ -356,18 +356,18 @@ def save_checkpoint(model, processor, args, run_name, checkpoint_label, emotions
     visual = base.visual if args.vision_tuning == "full" else base.visual.merger
     torch.save({k: v.detach().cpu() for k, v in visual.state_dict().items()}, path / "visual.pt")
     torch.save(base.get_output_embeddings().state_dict(), path / "classifier.pt")
-    variant = getattr(args, "au_variant", "none")
-    metadata = dict(model_type=MODEL_TYPES[variant], args=vars(args), loso=run_name, checkpoint_label=checkpoint_label,
+    scheme = getattr(args, "clip_scheme", "none")
+    metadata = dict(model_type=MODEL_TYPES[scheme], args=vars(args), loso=run_name, checkpoint_label=checkpoint_label,
                     class_names=class_names_by_id(emotions), instruction=build_instruction(emotions, args),
                     base_commit=getattr(base.config, "_commit_hash", None))
-    if variant != "none":
+    if scheme != "none":
         metadata["au_alignment"] = dict(
             temperature=AU_TEMPERATURE, direction="video_to_text", pooling="last_token", normalization="l2",
             text_input="plain_sentence_without_special_tokens", candidates="unique_action_sets_per_update",
             template_sampling="uniform_per_action_set_per_update", seed=args.seed,
             progress="completed_updates / planned_updates", loss="p * CE + (2 - p) * AU",
         )
-    if variant == "b":
+    if scheme == "b":
         metadata["vision_config"] = base.visual.config.to_dict()
     (path / "run_config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
@@ -509,7 +509,7 @@ def train_one_epoch(loader, model, processor, optimizer, args, emotions, eval_ca
 @torch.no_grad()
 def evaluate(loader, model, processor, args, emotions, split_name="val"):
     model.eval()
-    if getattr(args, "au_variant", None) == "b" and not isinstance(model, VisionClassifier):
+    if getattr(args, "clip_scheme", None) == "b" and not isinstance(model, VisionClassifier):
         with vision_only(model) as visual:
             return evaluate_batches(loader, visual, processor.image_processor, args, emotions, split_name)
     return evaluate_batches(loader, model, processor, args, emotions, split_name)
